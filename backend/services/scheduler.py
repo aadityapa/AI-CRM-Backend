@@ -67,6 +67,10 @@ DEFAULTS = {
     #: Employees whose last working day has passed become Inactive (16 Oct 2026).
     "scheduler.employee_separations": "true",
     "scheduler.release_reminders": "true",
+    #: Weekly digests (25 Nov 2026): stale Talent Pool records per owner, and
+    #: bench 30+ days to RMG / GM. Each deduped per ISO week.
+    "scheduler.talent_pool_freshness": "true",
+    "scheduler.bench_escalation": "true",
     #: Drop the heavy prompt/response text from AI call logs past the retention
     #: window and purge the expired response cache. Tokens, audio minutes, cost
     #: and interview attribution are KEPT — the cost report needs them for
@@ -689,6 +693,18 @@ def run_talent_pool_retention_job(db=None) -> dict:
     return run_retention(db)
 
 
+def run_talent_pool_freshness_job(db=None) -> dict:
+    """Talent Pool freshness — one digest per owner per week (services/talent_more)."""
+    from services.talent_more import run_freshness_digest
+    return run_freshness_digest(db)
+
+
+def run_bench_escalation_job(db=None) -> dict:
+    """Bench 30+ days → RMG / GM, one digest a week (services/bench_insights)."""
+    from services.bench_insights import run_bench_escalation
+    return run_bench_escalation(db)
+
+
 JOBS = {
     "timesheet_reminders": ("scheduler.timesheet_reminders", run_timesheet_reminders),
     "revenue_month_close": ("scheduler.revenue_month_close", run_revenue_month_close),
@@ -705,6 +721,8 @@ JOBS = {
     "talent_pool_index": ("scheduler.talent_pool_index", run_talent_pool_index_job),
     "talent_pool_alerts": ("scheduler.talent_pool_alerts", run_talent_pool_alerts_job),
     "talent_pool_retention": ("scheduler.talent_pool_retention", run_talent_pool_retention_job),
+    "talent_pool_freshness": ("scheduler.talent_pool_freshness", run_talent_pool_freshness_job),
+    "bench_escalation": ("scheduler.bench_escalation", run_bench_escalation_job),
 }
 
 #: Jobs that run on every scheduler pass (≈15 min) rather than once a day after

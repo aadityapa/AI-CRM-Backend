@@ -77,6 +77,23 @@ TABS: dict[str, str] = {
     # over existing data). Read-only page, no form: applying reuses the
     # candidate page's multi-apply. Defaults: TA · RMG · Sales Head.
     "talent-pool": "Talent Pool",
+    # 23 Nov 2026 — RMG / GM / CEO track every bench and deployed person with
+    # their history, tasks, daily activity and resume. No form.
+    "bench": "Bench & Deployed",
+    # 23 Nov 2026 — every employee's own login: daily activity, the tasks RMG
+    # gave them, their resume. The seeded "Employee" role grants only this.
+    "my-workspace": "My Workspace (employee)",
+    # 25 Nov 2026 (user report: "some newly added tabs are missing in Access
+    # Control"). Sidebar pages that used to follow a role / approval only, now
+    # grantable on their own. Each page's data routes also accept the page grant
+    # (`crm_deps.page_or`); migration 0161 wrote them into every configured role
+    # that saw the page before, so nothing changed on deploy.
+    "screening-desk": "RMG Desk",
+    "careers-applications": "Careers Applications",
+    "e-invoices": "E-invoices (needs Invoices: View)",
+    "received-amounts": "Received Amount",
+    "received-tds": "Received TDS",
+    "expenses": "Expenses",
 }
 
 # ------------------------------------------------------------------ Interview Platform tabs
@@ -351,8 +368,24 @@ SUB_TABS: dict[str, dict[str, str]] = {
         "documents": "Documents", "holidays": "Holidays", "opportunities": "Opportunities",
         "pos": "Purchase Orders", "invoices": "Invoices", "projects": "Projects",
         "project-employees": "Project Employees", "receipts": "Received Amount",
-        "activity": "Activity Log",
+        "tds-receipts": "Received TDS", "activity": "Activity Log",
     },
+    # 25 Nov 2026 — the Dashboard's tabs (Admin / CEO dashboard; Finance / Sales
+    # get Finance + Billing Tracker). A tick can only HIDE one: the server keeps
+    # the Customer / Sales / People data Admin / CEO only.
+    "dashboard": {
+        "finance": "Finance", "customer": "Customer", "sales": "Sales", "people": "People",
+        "billing": "Billing Tracker", "approvals": "Invoice approvals",
+    },
+    "bench": {
+        "bench": "Bench", "deployed": "Deployed", "groups": "Groups",
+        "insights": "Insights", "training": "Training",
+    },
+    # 25 Nov 2026: the employee portal adds Home, Open positions, AI interviews,
+    # Applications and Training beside the first four.
+    "my-workspace": {"home": "Home", "opportunities": "Open positions", "applications": "My applications",
+                     "interviews": "AI interview reports", "training": "Training",
+                     "today": "Today", "tasks": "Tasks", "resume": "Resume", "history": "History"},
     "branch-policy": {
         "policy": "Policy & Billing", "opportunities": "Opportunities", "projects": "Projects",
         "timesheets": "Timesheets", "invoices": "Invoices", "receipts": "Received Amount",
@@ -377,6 +410,8 @@ SUB_TABS: dict[str, dict[str, str]] = {
         "personal": "Personal Info", "education": "Education", "experience": "Experience",
         "skills": "Skills", "profiles": "Linked Opportunities", "resumes": "Resumes",
         "matching": "Matching positions", "outreach": "Outreach", "emails": "Emails",
+        # The list page's second view (24 Nov 2026).
+        "readiness": "Interview readiness",
     },
     "projects": {
         "overview": "Overview", "team": "Team", "timesheets": "Timesheet",
@@ -391,12 +426,15 @@ SUB_TABS: dict[str, dict[str, str]] = {
         "approvals": "Timesheet Approvals", "all": "All Timesheets",
     },
     "invoices": {
-        "All": "All invoices", "Proforma": "Proforma", "Awaiting_Customer": "Awaiting customer",
+        "All": "All invoices", "Pending": "Pending work (timesheets & Proformas)",
+        "Proforma": "Proforma", "Awaiting_Customer": "Awaiting customer",
         "Customer_Approved": "Customer approved", "EInvoice": "E-invoice",
         "Unpaid": "Unpaid", "Partially_Paid": "Partially Paid", "Paid": "Paid",
     },
     "employees": {"profile": "Profile", "employee_history": "History", "history": "Project History"},
-    "talent-pool": {"search": "Search the pool", "position": "Match a position", "retention": "Retention"},
+    "talent-pool": {"search": "Search the pool", "ready": "Ready to place", "position": "Match a position",
+                    "groups": "Groups", "retention": "Retention", "fresh": "Keep up to date",
+                    "dupes": "Duplicates"},
 }
 for _tab, _subs in SUB_TABS.items():
     _fields = FIELDS_BY_TAB.setdefault(_tab, {})

@@ -63,7 +63,7 @@ TABS = {
     "ta_pending": ("Pending activities",
                    "Everything waiting on you — interviews to schedule and candidates awaiting your call — "
                    "filter by activity, round, customer or position."),
-    "screening": ("To screen", "Applicants waiting for your Shortlist / Reject on the Screening Desk."),
+    "screening": ("To screen", "Applicants waiting for your Shortlist / Reject on the RMG Desk."),
     "route": ("Choose route", "Shortlisted candidates waiting for you to pick the AI or manual L1."),
     # Finance (29 Sep 2026): the billing chain in reading order — what is coming
     # (the GM still has to raise the Proforma), what is Finance's move, what is done.
@@ -177,7 +177,7 @@ def _item(key, title, subtitle="", *, chip=None, tone="info", when=None, path=""
 
 #: Where a Dashboard tile opens (28 Sep 2026, user ask: "the Dashboard just
 #: shows the buttons; clicking one opens the page where the work is done").
-#: RMG / GM categories open the Screening Desk on that task; every other tab
+#: RMG / GM categories open the RMG Desk on that task; every other tab
 #: opens the My Tasks page on that tab.
 TASKS_PAGE = "my-tasks"
 
@@ -1970,9 +1970,10 @@ def invoice_states(db: Session, invoices, today=None) -> dict[int, tuple[str, st
 
 def _collect_stage(inv) -> str:
     """The stage words of an invoice on a collections list (every one there is
-    overdue): "Partially paid" once any cash or TDS is in, else "Unpaid" — the
-    Invoices tabs' words, so the Status filter splits them the same way."""
-    money_in = float(getattr(inv, "paid_amount", 0) or 0) + float(getattr(inv, "tds_deducted", 0) or 0)
+    overdue): "Partially paid" once cash is in, else "Unpaid" — the Invoices
+    tabs' words, so the Status filter splits them the same way. A TDS deduction
+    alone is not money received (21 Nov 2026)."""
+    money_in = float(getattr(inv, "paid_amount", 0) or 0)
     return "Partially paid" if money_in > 0 else "Unpaid"
 
 
@@ -2431,7 +2432,7 @@ _SCREENER_STAGE = {"ts_approve": "Your move", "proforma_raise": "Your move",
 
 
 def _screener_tabs(db: Session, user) -> list[dict]:
-    """RMG / GM (28 Sep 2026): the SAME categories as the Screening Desk's task
+    """RMG / GM (28 Sep 2026): the SAME categories as the RMG Desk's task
     board (`services/rmg_tasks.screener_tasks`) — so the Dashboard and the desk
     can never disagree. Feedback items keep `profile_id`, so the Dashboard
     still records the verdict in a pop-up; empty extras are left out."""

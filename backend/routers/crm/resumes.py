@@ -15,7 +15,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from crm_deps import (
-    CurrentUser, PageParams, any_crm_role, get_crm_db, page_params, gated_read, gated_write, screener_or,
+    CurrentUser, PageParams, staff_crm_role, get_crm_db, page_params, gated_read, gated_write, screener_or,
 )
 from models import (
     AiInterviewStatus, AtsStatus, Candidate, CandidateProfile,
@@ -806,7 +806,7 @@ def bulk_zip_job_status(
     db: Session = Depends(get_crm_db),
     # Serves BOTH bulk jobs (requirement resumes + candidate pool), and only
     # ever returns the caller's OWN job — see the ownership check below.
-    user: CurrentUser = Depends(any_crm_role),
+    user: CurrentUser = Depends(staff_crm_role),
 ):
     """Progress/result for a bulk ZIP job. `status`: running | done | error."""
     job = _bulk_jobs_get(job_id)
@@ -1309,7 +1309,7 @@ def _with_other_positions(db: Session, rows: list[dict]) -> None:
 
 
 def _with_screening_extras(db: Session, rows: list[dict]) -> None:
-    """What the Screening Desk prints per candidate, on Applied Candidates too
+    """What the RMG Desk prints per candidate, on Applied Candidates too
     (7 Oct 2026, user ask: "GM / RMG do everything from Applied Candidates"):
     `direct_to_sales_block`, `internal_employee` + `fast_track_block` and
     `new_results` (finished interviews no screener has marked reviewed).
@@ -1434,7 +1434,7 @@ def _with_profile_ai(db: Session, data: list[dict]) -> None:
     """AI L1 facts for resume rows whose interview is linked by PROFILE.
 
     The resume enrichment finds an AI interview through `resume_id`; one
-    scheduled from the profile, the Screening Desk or on an older resume row of
+    scheduled from the profile, the RMG Desk or on an older resume row of
     the same candidate is linked by `profile_id` only — the row then read "no
     AI interview" and kept offering AI L1 / Manual L1 after the interview was
     done, with no L2 (6 Oct 2026, user report). The same facts are filled from

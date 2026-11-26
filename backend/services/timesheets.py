@@ -473,10 +473,34 @@ def pe_period_bounds(year: int, month: int, pe) -> tuple[date, date]:
     onboarding = getattr(pe, "onboarding_date", None) if pe is not None else None
     if onboarding and onboarding > start:
         start = min(onboarding, end)
-    exit_date = getattr(pe, "exit_date", None) if pe is not None else None
-    if getattr(pe, "is_exit", False) and exit_date and exit_date < end:
-        end = max(exit_date, start)
+    # The last day owed (26 Nov 2026): the earlier of the person's exit date and
+    # the project's last working day — whether or not the exit has been
+    # APPLIED yet. A scheduled close caps `exit_date` straight away but sets
+    # `is_exit` only when the daily job runs, so a sheet created in between
+    # used to run to the month end and a Monthly rate billed the whole month.
+    last = _last_day_owed(pe)
+    if last and last < end:
+        end = max(last, start)
     return start, end
+
+
+def _last_day_owed(pe) -> date | None:
+    """Earlier of `pe.exit_date` and the project's `end_date` (None = open).
+    Mirrors `billing_rules.last_working_day`; never raises."""
+    if pe is None:
+        return None
+    days = []
+    exit_date = getattr(pe, "exit_date", None)
+    if isinstance(exit_date, date):
+        days.append(exit_date)
+    try:
+        project = getattr(pe, "project", None)
+    except Exception:  # noqa: BLE001 — a detached row cannot load its project
+        project = None
+    end_date = getattr(project, "end_date", None) if project is not None else None
+    if isinstance(end_date, date):
+        days.append(end_date)
+    return min(days) if days else None
 
 
 def pe_period_range_label(year: int, month: int, pe) -> str:

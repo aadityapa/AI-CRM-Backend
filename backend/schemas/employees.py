@@ -57,6 +57,7 @@ class EmployeeCreate(BaseModel):
     present_address: dict[str, Any] | None = None    # {line1,line2,city,state,postal_code,country,phone?}
     permanent_address: dict[str, Any] | None = None
     work_location: str | None = Field(default=None, max_length=120)
+    based_location: str | None = Field(default=None, max_length=120)
     role_title: str | None = Field(default=None, max_length=120)
     skills: list[str] | None = None
     experience_years: Decimal | None = Field(default=None, ge=0)
@@ -110,6 +111,7 @@ class EmployeeUpdate(BaseModel):
     present_address: dict[str, Any] | None = None
     permanent_address: dict[str, Any] | None = None
     work_location: str | None = Field(default=None, max_length=120)
+    based_location: str | None = Field(default=None, max_length=120)
     role_title: str | None = Field(default=None, max_length=120)
     skills: list[str] | None = None
     experience_years: Decimal | None = Field(default=None, ge=0)

@@ -98,8 +98,24 @@ if /I "%MODE%"=="https" (
   )
 )
 
-echo Configuring Windows Firewall rule for port %PORT% (best effort)...
-netsh advfirewall firewall add rule name="karnex-ai-hr-%PORT%" dir=in action=allow protocol=TCP localport=%PORT% >nul 2>&1
+REM Other PCs on the network can reach the app only when Windows Firewall lets port %PORT% in.
+REM Opening it needs administrator rights, so ask Windows once (a UAC prompt) when it is still closed.
+set "LANPS=%ROOT%scripts\lan_access.ps1"
+set "LAN_BLOCKED="
+echo Checking that other PCs on the network can reach port %PORT%...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LANPS%" -Port %PORT% -Check
+if not errorlevel 1 goto :lan_ok
+net session >nul 2>&1
+if not errorlevel 1 goto :lan_fix_admin
+echo Windows will ask for permission to open port %PORT% for other PCs. Please click Yes.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath powershell -Verb RunAs -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"%LANPS%\" -Port %PORT% -Fix' } catch { exit 1 }"
+goto :lan_recheck
+:lan_fix_admin
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LANPS%" -Port %PORT% -Fix
+:lan_recheck
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LANPS%" -Port %PORT% -Check >nul 2>&1
+if errorlevel 1 set "LAN_BLOCKED=1"
+:lan_ok
 
 echo Stopping old KARNEX backend instances (ports 1010, 8443, %PORT%)...
 taskkill /FI "WINDOWTITLE eq karnex AI HR*" /F >nul 2>&1
@@ -195,6 +211,15 @@ if defined PUBLIC_BASE_URL (
 )
 echo Logs:       !LOGFILE!
 echo.
+if defined LAN_BLOCKED (
+  echo WARNING: Windows Firewall still blocks other PCs on port %PORT%.
+  echo          Right-click start_app.bat and choose "Run as administrator" once, then other PCs can open the LAN URL.
+  echo.
+)
+if /I "%SCHEME%"=="https" (
+  echo On another PC the browser warns about the certificate the first time: click Advanced, then Proceed.
+  echo.
+)
 echo Build UI first from frontend repo:  cd ..\AI-Interview-Model-F-V2 ^& start_frontend.bat
 
 endlocal

@@ -215,6 +215,20 @@ def any_crm_role(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
     return user
 
 
+def staff_crm_role(user: CurrentUser = Depends(any_crm_role)) -> CurrentUser:
+    """`any_crm_role` for routes that serve candidate / pipeline data (26 Nov 2026).
+
+    An employee-only login (Employee + Interviewer) holds a CRM role, so the
+    plain `any_crm_role` let it read any candidate by id — phone, CTC, CV, and
+    every email sent to them including the AI-interview link and access key.
+    Their own work lives under My Workspace / My Interviews, which have their
+    own routes; here they get the same 403 as the deal routes.
+    """
+    from services.employee_scope import refuse_employee_only
+    refuse_employee_only(user)
+    return user
+
+
 def _roles_for_username(username: str) -> set[str] | None:
     """CRM role names for a username, or None when the CRM DB isn't configured.
 
@@ -307,6 +321,11 @@ def enforce_roles(request: Request, *allowed: str, allow_admin: bool = True,
     _uid, roles, template_mode = found
     if not roles:              # no CRM role assigned → legacy mode (don't lock out)
         return
+    # 25 Nov 2026: an employee-only login (Employee + Interviewer) never opens the
+    # Interview Platform's staff pages, whatever its role grants.
+    from services.employee_scope import PLATFORM_REFUSAL, names_are_employee_only
+    if names_are_employee_only(roles):
+        raise HTTPException(status_code=403, detail=PLATFORM_REFUSAL)
     allowed_set = set(allowed) | ({"Admin", "CEO"} if allow_admin else set())
     if roles & {"Admin", "CEO"} & allowed_set:
         return
@@ -463,6 +482,54 @@ def screener_or(gate):
                 raise
             from services.action_permissions import screens_as_rmg
             if screens_as_rmg(db, user):
+                return user
+            raise
+
+    return dep
+
+
+def page_granted(db: Session, user: CurrentUser, pages, mode: str = "view") -> bool:
+    """True when this login's role permissions (Access Control ▸ Roles &
+    permissions) grant one of `pages` at `mode` or higher. Admin/CEO → True;
+    an unrestricted login (no configured role) → False — the route's own gate
+    decides for them. Never raises."""
+    if user.roles & {"Admin", "CEO"}:
+        return True
+    names = (pages,) if isinstance(pages, str) else tuple(pages)
+    try:
+        from services.access_registry import mode_satisfies
+        from services.access_templates import effective_access
+        acc = effective_access(db, user.id, set(user.roles))
+    except Exception:  # noqa: BLE001
+        return False
+    if acc.get("full"):
+        return True
+    if acc.get("visible_tabs") is None:
+        return False
+    tabs = acc.get("tabs") or {}
+    return any(mode_satisfies(tabs.get(p), mode) for p in names)
+
+
+def page_or(pages, gate, mode: str = "view"):
+    """Admit a login whose role permissions grant the sidebar PAGE `pages`
+    when `gate` (the data route's ordinary gate) refuses with a 403 — 25 Nov
+    2026. The sidebar entries RMG Desk, Careers Applications, E-invoices,
+    Received Amount, Received TDS and Expenses read data that lives under
+    another tab (profiles, requirements, invoices…); Access Control now lists
+    each page on its own, so granting the page must also open the data it
+    shows. Approval-kind writes keep their own gate."""
+    import inspect
+
+    wants_db = "db" in inspect.signature(gate).parameters
+
+    def dep(user: CurrentUser = Depends(get_current_user),
+            db: Session = Depends(get_crm_db)) -> CurrentUser:
+        try:
+            return gate(user, db) if wants_db else gate(user)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            if user.roles and page_granted(db, user, pages, mode):
                 return user
             raise
 

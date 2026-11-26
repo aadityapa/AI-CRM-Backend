@@ -1,4 +1,4 @@
-"""Screening Desk API (25 Sep 2026) — see services/screening_desk.py for the rules.
+"""RMG Desk API (25 Sep 2026) — see services/screening_desk.py for the rules.
 
     GET  /api/screening-desk          the queue (+ counts, positions, filter options,
                                       the ladder state per row, RMG's approval queue)
@@ -17,16 +17,19 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, gated_write_action, get_crm_db
+from crm_deps import CurrentUser, gated_write_action, get_crm_db, page_or
 from schemas.common import envelope
 from services import rmg_tasks
 from services import screening_desk as desk
 
-router = APIRouter(prefix="/api/screening-desk", tags=["CRM: Screening Desk"])
+router = APIRouter(prefix="/api/screening-desk", tags=["CRM: RMG Desk"])
 
 #: Everyone who may decide at the screening gate may work the desk. An
 #: APPROVAL gate: the Profiles tab grant only lets a templated user reach it.
 desk_gate = gated_write_action("profile.rmg_screening", "profiles")
+#: Reading the desk also opens for a role granted the "RMG Desk" page in Access
+#: Control (25 Nov 2026); the decisions keep their approval gate.
+desk_read = page_or("screening-desk", desk_gate)
 
 
 def hm_opportunity_scope(db: Session, user) -> tuple[int, ...] | None:
@@ -71,7 +74,7 @@ def screening_queue(
     page: int = 1,
     limit: int = desk.DEFAULT_LIMIT,
     db: Session = Depends(get_crm_db),
-    user: CurrentUser = Depends(desk_gate),
+    user: CurrentUser = Depends(desk_read),
 ):
     task = (task or "").strip().lower() or None
     ids = tuple(rmg_tasks.task_profile_ids(db, user, task)) if task else None
@@ -104,7 +107,7 @@ def screening_queue(
 def score_unscored(
     payload: ScoreIn,
     db: Session = Depends(get_crm_db),
-    user: CurrentUser = Depends(desk_gate),
+    user: CurrentUser = Depends(desk_read),
 ):
     result = desk.score_profiles(db, payload.profile_ids, user)
     db.commit()
@@ -113,7 +116,7 @@ def score_unscored(
 
 
 @router.get("/tasks")
-def screener_tasks(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(desk_gate)):
+def screener_tasks(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(desk_read)):
     """Every RMG / GM pending task by category — the desk's task board and the
     Dashboard work desk read the same list (services/rmg_tasks.py)."""
     return envelope(rmg_tasks.screener_tasks(db, user))
@@ -121,7 +124,7 @@ def screener_tasks(db: Session = Depends(get_crm_db), user: CurrentUser = Depend
 
 @router.get("/handed-over")
 def handed_over(days: int = rmg_tasks.HANDOVER_DAYS, db: Session = Depends(get_crm_db),
-                user: CurrentUser = Depends(desk_gate)):
+                user: CurrentUser = Depends(desk_read)):
     """Candidates submitted to Sales recently, with where each one is now — the
     "Submit to Sales" task's history (services/rmg_tasks.recent_handovers)."""
     return envelope(rmg_tasks.recent_handovers(db, days=max(1, min(int(days), 180))))

@@ -256,6 +256,64 @@ def _kind_index(db: Session, employee_ids: set[int]) -> dict[int, tuple[str, str
 # --------------------------------------------------------------------------- finance
 
 
+#: Stage order of the reconciliation strip (the Invoices tabs' order).
+RECONCILE_STAGES = ("awaiting_customer", "pending_einvoice", "unpaid", "partially_paid", "paid")
+
+
+def stage_counts(rows) -> dict:
+    """PURE. {stage: {count, amount (before GST)}} from (stage, sub_total) rows,
+    every stage of `RECONCILE_STAGES` present (zeros included)."""
+    out = {s: {"count": 0, "amount": 0.0} for s in RECONCILE_STAGES}
+    for stage, sub in rows:
+        if stage not in out:
+            continue
+        out[stage]["count"] += 1
+        out[stage]["amount"] = round(out[stage]["amount"] + float(sub or 0), 2)
+    return out
+
+
+def _invoice_stages(db: Session, period: Period, customer_id=None, scoped=None) -> dict:
+    """21 Nov 2026 (CEO report: "we paid 139 invoices, the dashboard did not move").
+    The Invoices tabs count EVERY invoice since Settings ▸ Billing ▸ Data starts
+    from; the Finance tab counts the invoices whose WORK month is in the period.
+    This puts the two side by side with ONE stage rule (`invoice_stage_case`):
+    the period's invoices by stage, and the invoices of the data window that fall
+    BEFORE the period (e.g. March 2026 work, which belongs to FY 2025-26)."""
+    from models import Customer, Timesheet
+    from services.billing_rules import data_start_date, invoice_stage_case
+    from services.revenue_report import INVOICE_CUSTOMER_ID, _invoice_filters, work_window_clause
+
+    stage = invoice_stage_case()
+
+    def rows(start, end):
+        with db.begin_nested():   # a failure here must never poison the tab's transaction
+            return _rows(start, end)
+
+    def _rows(start, end):
+        return db.execute(
+            select(stage, Invoice.sub_total)
+            .join(Project, Project.id == Invoice.project_id)
+            .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
+            .join(Customer, Customer.id == INVOICE_CUSTOMER_ID)
+            .outerjoin(Timesheet, Timesheet.id == Invoice.timesheet_id)
+            .where(work_window_clause(start, end), *_invoice_filters(customer_id, scoped))
+        ).all()
+
+    in_period = stage_counts(rows(period.start, period.end))
+    start = data_start_date()
+    before = None
+    if start < period.start:
+        before = stage_counts(rows(start, period.start - timedelta(days=1)))
+        before = {"from": start.isoformat(), "to": (period.start - timedelta(days=1)).isoformat(),
+                  "stages": before, "count": sum(v["count"] for v in before.values())}
+    return {
+        "period_label": period.label,
+        "stages": in_period,
+        "count": sum(v["count"] for v in in_period.values()),
+        "before": before,
+    }
+
+
 def _finance(db: Session, period: Period, today: date,
              customer_id: int | None = None, project_id: int | None = None,
              branch_id: int | None = None) -> dict:
@@ -354,6 +412,8 @@ def _finance(db: Session, period: Period, today: date,
         "track_people_cost": rep.get("track_people_cost", True),
         "headline": rep["headline"],
         "money": money_total,
+        "invoice_stages": _safe(lambda: _invoice_stages(db, period, customer_id, scoped), None,
+                                "invoice stages"),
         "targets": rep["targets"],
         "margin": {k: v for k, v in rep["margin"].items() if k != "by_customer"},
         "collections": rep["collections"],

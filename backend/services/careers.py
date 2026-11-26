@@ -520,7 +520,10 @@ def normalise_ctc_details(details: dict | None) -> dict:
     return out
 
 
-VIA_TAG = {"careers": "[careers]", "apply_link": "[apply_link]"}
+VIA_TAG = {"careers": "[careers]", "apply_link": "[apply_link]", "employee": "[employee]"}
+#: Where each door is, in words (25 Nov 2026: an employee applies from My Workspace).
+VIA_WHERE = {"careers": "the Karnex careers page", "apply_link": "the position's application link",
+             "employee": "My Workspace (an internal employee)"}
 
 
 def mark_interested(db: Session, profile: CandidateProfile | None, via: str, channel: str = "") -> bool:
@@ -535,7 +538,7 @@ def mark_interested(db: Session, profile: CandidateProfile | None, via: str, cha
         return False
     if (opening_states(db, [profile.id]).get(profile.id) or {}).get("state") == "interested":
         return False
-    where = "the Karnex careers page" if via == "careers" else "the position's application link"
+    where = VIA_WHERE.get(via, VIA_WHERE["apply_link"])
     ch = f" ({channel})" if channel and not is_direct(channel) else ""
     log_activity(db, CandidateProfileActivityLog, "profile_id", profile.id, None, INTERESTED_ACTION,
                  f"{VIA_TAG.get(via, '')} Applied through {where}{ch} — already interested; "
@@ -600,7 +603,7 @@ def land_candidacy(db: Session, resume: Resume, req: Requirement, details: dict,
             assign_owner(db, profile, req)
             if not mark_interested(db, profile, via, channel) and how == "existing":
                 stage = getattr(profile.pipeline_status, "value", profile.pipeline_status)
-                where = "the Karnex careers page" if via == "careers" else "the position's application link"
+                where = VIA_WHERE.get(via, VIA_WHERE["apply_link"])
                 log_activity(db, CandidateProfileActivityLog, "profile_id", profile.id, None, "REAPPLIED_PUBLIC",
                              f"Applied again through {where} — the candidacy is already at {stage}; nothing moved.")
     except Exception:
@@ -683,6 +686,12 @@ def notify_tas(db: Session, req: Requirement, resume: Resume, name: str, *,
                    "(no opening email needed) and wait in Applied Candidates at Sourcing — check the details "
                    "and send them for Technical Screening.")
             event, prefix = "careers.application", "careers"
+        elif via == "employee":
+            title = f"Internal employee applied: {name}"
+            msg = (f"{name}, a Karnex employee, applied to {label} from My Workspace with their Karnex "
+                   "resume. They are already interested and wait in Applied Candidates at Sourcing — "
+                   "check the details and send them for Technical Screening.")
+            event, prefix = "employee.internal_application", "employee"
         else:
             title = f"New application via link: {name}"
             msg = (f"{name} applied to {label} through the public application link. They are already "

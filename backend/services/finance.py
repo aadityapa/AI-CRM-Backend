@@ -155,19 +155,31 @@ def resolve_billing_branch(
 
 
 def _items_from_lines(lines) -> list[dict]:
-    """Map invoice lines (ORM or dict) to tax_invoice LineItem-shaped dicts."""
+    """Map invoice lines (ORM or dict) to tax_invoice LineItem-shaped dicts.
+
+    ⚠️ The line's STORED amount wins over qty × rate (24 Nov 2026). A part
+    month bills days × per-day to the paisa while qty is kept to 4 decimals, so
+    qty × rate can differ from the amount on the line by a few rupees — the
+    invoice page then showed a sub-total / GST / total that did not match the
+    invoice that was issued (reported: ₹3,22,541.00 on screen against
+    ₹3,22,537.66 on the invoice)."""
     items: list[dict] = []
     for line in lines or []:
         if isinstance(line, dict):
             hours = line.get("billing_hours", line.get("qty", 0))
             rate = line.get("rate_per_hour", line.get("rate", 0))
+            amount = line.get("amount_override", line.get("amount"))
         else:
             hours = getattr(line, "qty", 0)
             rate = getattr(line, "rate", 0)
-        items.append({
+            amount = getattr(line, "amount", None)
+        item = {
             "billing_hours": ti.num(hours),
             "rate_per_hour": ti.num(rate),
-        })
+        }
+        if amount is not None and amount != "":
+            item["amount_override"] = ti.num(amount)
+        items.append(item)
     return items
 
 
@@ -358,13 +370,22 @@ def apply_round_off(invoice: Invoice, enabled: bool) -> None:
     """
     from decimal import ROUND_HALF_UP
 
-    exact, whole = ti.round_to_rupee(Decimal(str(invoice.sub_total or 0)) + Decimal(str(invoice.tax_amount or 0)))
-    if enabled:
-        invoice.round_off = whole - exact
-        grand_total = whole
+    ov = getattr(invoice, "amount_override", None)
+    if ov:
+        # Admin / CEO typed the amounts (0159) — they stay exactly as typed.
+        invoice.sub_total = Decimal(str(ov.get("sub_total") or 0))
+        invoice.tax_amount = Decimal(str(ov.get("total_gst") or 0))
+        ro = ov.get("round_off")
+        invoice.round_off = None if ro is None else Decimal(str(ro))
+        grand_total = Decimal(str(ov.get("grand_total") or 0))
     else:
-        invoice.round_off = None
-        grand_total = exact
+        exact, whole = ti.round_to_rupee(Decimal(str(invoice.sub_total or 0)) + Decimal(str(invoice.tax_amount or 0)))
+        if enabled:
+            invoice.round_off = whole - exact
+            grand_total = whole
+        else:
+            invoice.round_off = None
+            grand_total = exact
     invoice.grand_total = grand_total
     paid = Decimal(str(invoice.paid_amount or 0))
     # TDS the customer withheld settles the invoice too (0136).
@@ -440,9 +461,86 @@ def ensure_unique_po_number(db: Session, po_number: str, exclude_id: int | None 
         raise HTTPException(status_code=400, detail=f"PO number '{po_number}' already exists")
 
 
-def ensure_unique_invoice_number(db: Session, invoice_number: str) -> None:
-    if db.execute(select(Invoice.id).where(Invoice.invoice_number == invoice_number)).first():
-        raise HTTPException(status_code=400, detail=f"Invoice number '{invoice_number}' already exists")
+#: Dash look-alikes a number pasted from Word / Excel / a PDF carries.
+_DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−﹘﹣－"), "-")
+INVOICE_NUMBER_MAX = 64
+
+
+def normalize_invoice_number(raw) -> str:
+    """The number as it is stored (26 Nov 2026, PURE): trimmed, inner
+    whitespace collapsed, dash look-alikes turned into '-'. Case is kept as
+    typed — the customer's own scheme decides it."""
+    text = " ".join(str(raw or "").translate(_DASHES).split())
+    return text[:INVOICE_NUMBER_MAX]
+
+
+def invoice_number_key(raw) -> str:
+    """What two numbers are compared on (PURE): normalized, no spaces, upper
+    case — so "KRSW26-27-65-VS", "krsw26-27-65-vs" and "KRSW26 -27-65-VS" are
+    the same number."""
+    return normalize_invoice_number(raw).replace(" ", "").upper()
+
+
+def find_invoice_number(db: Session, invoice_number, exclude_id: int | None = None) -> Invoice | None:
+    """The invoice already carrying this number — as its tax number OR the
+    Proforma number it was raised under — else None."""
+    key = invoice_number_key(invoice_number)
+    if not key:
+        return None
+
+    def folded(col):
+        return sa.func.upper(sa.func.replace(sa.func.coalesce(col, ""), " ", ""))
+
+    stmt = select(Invoice).where(sa.or_(folded(Invoice.invoice_number) == key,
+                                        folded(Invoice.proforma_number) == key))
+    if exclude_id is not None:
+        stmt = stmt.where(Invoice.id != exclude_id)
+    return db.execute(stmt.order_by(Invoice.id).limit(1)).scalars().first()
+
+
+def invoice_number_owner(db: Session, inv: Invoice) -> str:
+    """"Tax invoice KRSW26-27-65-VS for Uno Minda, dated 05 Sep 2026" — never raises."""
+    try:
+        kind = "Proforma" if getattr(inv, "is_proforma", False) else "Tax invoice"
+        cust = None
+        po = getattr(inv, "po", None)
+        project = getattr(inv, "project", None)
+        for holder in (po, project):
+            c = getattr(holder, "customer", None) if holder is not None else None
+            if c is not None:
+                cust = getattr(c, "legal_entity_name", None) or getattr(c, "name", None)
+                break
+        words = f"{kind} {inv.invoice_number}"
+        if cust:
+            words += f" for {cust}"
+        if inv.invoice_date:
+            words += f", dated {inv.invoice_date:%d %b %Y}"
+        return words
+    except Exception:  # noqa: BLE001
+        return f"invoice #{inv.id}"
+
+
+def ensure_unique_invoice_number(db: Session, invoice_number, exclude_id: int | None = None) -> str:
+    """Refuse a number that is already in the tool; return it normalized.
+
+    26 Nov 2026 (user rule): an invoice number may exist ONCE. The old check
+    compared the exact text, so "krsw26-27-65-vs", a trailing space or a Word
+    en-dash slipped past and a second invoice was generated under a number
+    already issued. Now the comparison ignores case, spaces and dash
+    look-alikes, and also reads the Proforma numbers. `exclude_id` is the
+    invoice being renumbered itself. 409 with the invoice that holds it.
+    """
+    number = normalize_invoice_number(invoice_number)
+    if not number:
+        raise HTTPException(status_code=400, detail="Invoice number is required")
+    holder = find_invoice_number(db, number, exclude_id=exclude_id)
+    if holder is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Invoice number {number} is already present in the tool — "
+                    f"{invoice_number_owner(db, holder)}. Use a different invoice number."),
+        )
+    return number
 
 
 def apply_gst_split(po: PurchaseOrder, inter_state: bool) -> None:
@@ -1177,6 +1275,11 @@ def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None
             # The on-screen sheet prints a "Round Off" line and the rounded total.
             data["gst"]["round_off"] = _num(invoice.round_off)
             data["gst"]["grand_total"] = _num(invoice.grand_total)
+        ov = getattr(invoice, "amount_override", None)
+        if ov:
+            # Admin / CEO typed the amounts (0159) — the sheet prints exactly those.
+            from services.invoice_amounts import gst_block_with_override
+            data["gst"] = gst_block_with_override(data["gst"], ov)
         # Mirror resolved code at top level so the invoice header can always show it.
         data["resolved_state_code"] = data["gst"].get("buyer_state_code") or None
         data["resolved_state_source"] = data["gst"].get("buyer_state_source") or None

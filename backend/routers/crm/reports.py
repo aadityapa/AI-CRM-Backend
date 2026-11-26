@@ -13,7 +13,8 @@ from models import AppSetting
 from schemas.common import envelope
 from services import reports as svc
 from services.placements_report import placements_report
-from services.revenue_export import build_revenue_workbook
+from services.revenue_export import build_revenue_workbook, build_tracker_workbook
+from services.revenue_invoice_tracker import invoice_tracker
 from services.revenue_report import (
     TARGET_FY_KEY, TARGET_FY_PREFIX, TARGET_MONTH_KEY, TARGET_MONTH_PREFIX, Month, Period, fy_for,
     revenue_report,
@@ -172,6 +173,35 @@ def revenue(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.get("/revenue/invoice-tracker")
+def revenue_invoice_tracker(
+    month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
+    period: str | None = Query(None, description="month | quarter | fy (default month)"),
+    customer_id: int | None = Query(None, ge=1),
+    project_id: int | None = Query(None, ge=1),
+    branch_id: int | None = Query(None, ge=0),
+    format: str | None = Query(None, description="xlsx = download the table as Excel"),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(REVENUE_READ),   # same readers as the page
+):
+    """Finance's invoice tracker (24 Nov 2026): one row per issued tax invoice of
+    the page's period and scope — resource, billing month, days, amount, GST,
+    invoice, and whether the money was received. `format=xlsx` downloads it."""
+    try:
+        data = invoice_tracker(db, month, period, customer_id=customer_id,
+                               project_id=project_id, branch_id=branch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if (format or "").lower() == "xlsx":
+        return Response(
+            content=build_tracker_workbook(data),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition":
+                     f'attachment; filename="karnex-invoice-tracker-{data["period_key"]}.xlsx"'},
+        )
+    return envelope(data)
+
+
 @router.get("/revenue/placements")
 def revenue_placements(
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
@@ -287,10 +317,12 @@ def revenue_export(
                                 project_id=project_id, branch_id=branch_id)
         placements = placements_report(db, month_raw=month, period_raw=period,
                                        customer_id=customer_id, project_id=project_id)
+        tracker = invoice_tracker(db, month, period, customer_id=customer_id,
+                                  project_id=project_id, branch_id=branch_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return Response(
-        content=build_revenue_workbook(report, placements),
+        content=build_revenue_workbook(report, placements, tracker),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition":
                  f'attachment; filename="karnex-revenue-{report["period_key"]}.xlsx"'},

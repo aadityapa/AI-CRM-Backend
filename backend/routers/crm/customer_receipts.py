@@ -56,7 +56,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, PageParams, gated_read, gated_write_action, get_crm_db, page_params
+from crm_deps import CurrentUser, PageParams, gated_read, gated_write_action, get_crm_db, page_or, page_params
 from models import (
     Customer, CustomerBranch, CustomerReceipt, Employee, Invoice, InvoicePayment, Project, Timesheet,
 )
@@ -72,8 +72,11 @@ from services.invoice_customer_approval import payment_block
 router = APIRouter(prefix="/api/customer-receipts", tags=["customer-receipts"])
 log = logging.getLogger("karnex.crm.receipts")
 
-RC_READ = gated_read("invoices", "Finance", "Sales_Head", "Sales")
-RC_WRITE = gated_write_action("invoice.manage", "invoices", "Finance")
+#: 25 Nov 2026 — the "Received Amount" / "Received TDS" pages granted in Access
+#: Control open these routes too (view reads, edit maps / records money).
+RECEIPT_PAGES = ("received-amounts", "received-tds")
+RC_READ = page_or(RECEIPT_PAGES, gated_read("invoices", "Finance", "Sales_Head", "Sales"))
+RC_WRITE = page_or(RECEIPT_PAGES, gated_write_action("invoice.manage", "invoices", "Finance"), mode="edit")
 
 PAYMENT_MODES = ["NEFT", "RTGS", "IMPS", "UPI", "Cheque", "Cash", "Wire", "Other"]
 TWO = Decimal("0.01")

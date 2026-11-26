@@ -355,5 +355,5 @@ def _split_via(comment: str) -> tuple[str, str | None]:
     """"[careers] Applied …" → ("Applied …", "careers"). An interested row written
     by a public form (services/careers.mark_interested) carries its door, so
     Applied Candidates can say "Applied on the careers page" (3 Nov 2026)."""
-    m = re.match(r"\[(careers|apply_link)\]\s*", comment)
+    m = re.match(r"\[(careers|apply_link|employee)\]\s*", comment)
     return (comment[m.end():], m.group(1)) if m else (comment, None)

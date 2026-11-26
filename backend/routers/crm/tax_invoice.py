@@ -127,7 +127,7 @@ def crm_einvoice_pdf(
 
 def _einvoice_model(db: Session, invoice_id: int, request: Request, user: CurrentUser) -> ti.Invoice:
     from services.invoice_customer_approval import may_view_einvoice
-    if not may_view_einvoice(user):
+    if not may_view_einvoice(user, db):
         raise HTTPException(status_code=403, detail="Only Finance and Sales open the e-invoice.")
     invoice = get_invoice_or_404(db, invoice_id)
     if invoice.is_proforma or not invoice.irn_number:

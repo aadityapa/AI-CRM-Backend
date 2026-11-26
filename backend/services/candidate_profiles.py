@@ -876,7 +876,7 @@ def advance_on_hr_round_scheduled(db: Session, profile: CandidateProfile,
 def apply_round_verdict(db: Session, profile: CandidateProfile, event, user: CurrentUser,
                         previous_result: str | None) -> str | None:
     """Everything a saved round VERDICT sets in motion — ONE path for the
-    profile's feedback form, the Applied Candidates / Screening Desk dialogs
+    profile's feedback form, the Applied Candidates / RMG Desk dialogs
     and the panel member's My Interviews page (7 Oct 2026): the screeners'
     "Results to review" (+ their notice when someone else judged), then the
     pipeline move the verdict proves — HR's verdict ends the HR stage, a
@@ -1155,7 +1155,7 @@ def notify_rmg_new_applicant(db: Session, profile, actor=None) -> None:
         notify_role(
             db, "RMG",
             f"RMG screening needed: {cname}",
-            " · ".join(details) + " — review on the Screening Desk and Shortlist to choose "
+            " · ".join(details) + " — review on the RMG Desk and Shortlist to choose "
             "the interview route (AI L1 or manual L1).",
             applied_candidates_link(db, profile),
             event=RMG_SCREENING_REQUESTED_EVENT,
@@ -1252,7 +1252,7 @@ def record_stage_arrival(db: Session, profile: CandidateProfile, previous: str,
     """The side effects of arriving at a stage WITHOUT the transition map.
 
     For the one sanctioned jump the map does not model — an internal candidate
-    fast-tracked from TA / RMG straight to Sales (Screening Desk, 25 Sep 2026).
+    fast-tracked from TA / RMG straight to Sales (RMG Desk, 25 Sep 2026).
     Stamps the stage's workflow date and tells the stage owner, exactly as
     `perform_transition` would; the caller validates, sets the status, logs
     and commits.
@@ -1566,126 +1566,139 @@ def ensure_employee_for_joined_profile(db: Session, profile: CandidateProfile,
         when they join us, not when the customer onboards them onto the
         project — falling back to the offer's joining date on older profiles;
       * best-effort — a join must never fail because employee creation did.
+        The work runs inside a SAVEPOINT and is flushed there (26 Nov 2026):
+        a clash on a UNIQUE column (Emp ID, official email) used to surface at
+        the caller's commit, outside any guard, and failed the whole Joined
+        save. Now only the employee step is rolled back and the join stands.
     Returns the Employee, or None when it could not be created.
     """
-    from models import Employee, OfferHistory, ProfileType
-    from services.hr_offer import employee_ctc
-
     try:
-        candidate = db.get(Candidate, profile.candidate_id)
-        if candidate is None:
-            return None
-        offer = db.execute(
-            select(OfferHistory).where(OfferHistory.profile_id == profile.id)
-            .order_by(OfferHistory.id.desc())
-        ).scalars().first()
-        emp_ref = (getattr(profile, "employee_ref", None) or "").strip()
-
-        existing = db.execute(
-            select(Employee).where(Employee.candidate_profile_id == profile.id)
-        ).scalars().first()
-        if existing is None and emp_ref:
-            # An EXISTING employee (11 Sep 2026, user scenario: an internal
-            # trainee who cleared the customer rounds) is identified by the
-            # Emp ID HR typed in the Workflow section — that record is
-            # updated (designation, department, joining date …), never
-            # duplicated.
-            existing = db.execute(
-                select(Employee).where(func.lower(Employee.employee_code) == emp_ref.lower())
-            ).scalars().first()
-        if existing is None:
-            # An internal candidate applied with their OWN address, which the
-            # Employees record keeps as the personal email (29 Sep 2026: the
-            # Screening Desk already calls them internal on this key — the join
-            # must update that record, not create a second one). Same-name
-            # guard as the official-email match below.
-            own = (candidate.email or "").strip().lower()
-            if own and "@import.karnex.in" not in own and "@noemail" not in own:
-                match = db.execute(
-                    select(Employee).where(func.lower(Employee.personal_email) == own)
-                ).scalars().first()
-                if match is not None and ((match.first_name or "").strip().lower()
-                                          == (candidate.first_name or "").strip().lower()):
-                    existing = match
-        if existing is not None:
-            _sync_employee_from_joined_profile(db, existing, profile, candidate, offer)
-            return existing
-        # The OFFICIAL mailbox HR issued before Joined is the employee's address
-        # (0090, user decision) — the candidate's own email is their personal
-        # one and is kept as such below. Older profiles with none recorded
-        # fall back to the candidate email as before.
-        official = (getattr(profile, "official_email", None) or "").strip().lower()
-        email = official or (candidate.email or "").strip().lower()
-        # Placeholder addresses (import/no-email resumes) are not real emails,
-        # and employees.email is UNIQUE — synthesize a stable local address.
-        if not email or "@import.karnex.in" in email or "@noemail" in email:
-            email = f"candidate{profile.candidate_id}@pending.karnex.local"
-
-        by_email = db.execute(
-            select(Employee).where(func.lower(Employee.email) == email)
-        ).scalars().first()
-        if by_email is not None:
-            # Same person (a re-hire) → reuse. A DIFFERENT name on that email
-            # (2 Sep 2026: a candidate entered with a shared mailbox such as
-            # it_support@) must not be silently merged into that employee —
-            # the joiner would never appear in the Employees tab. Create them
-            # under a placeholder address instead; HR corrects the email.
-            same_person = (
-                (by_email.first_name or "").strip().lower()
-                == (candidate.first_name or "").strip().lower()
-            )
-            if same_person:
-                _sync_employee_from_joined_profile(db, by_email, profile, candidate, offer)
-                return by_email
-            email = f"candidate{profile.candidate_id}@pending.karnex.local"
-
-        if emp_ref and db.execute(
-            select(Employee.id).where(func.lower(Employee.employee_code) == emp_ref.lower())
-        ).first():
-            emp_ref = ""   # taken by someone else — leave blank for HR to fix
-
-        emp = Employee(
-            first_name=(candidate.first_name or "Candidate")[:120],
-            last_name=(candidate.last_name or None),
-            email=email[:255],
-            phone=(candidate.phone or None),
-            # INTERNAL (2 Sep 2026, user decision): a joined candidate is a
-            # Karnex employee on Karnex payroll, deployed to the customer —
-            # the same as every other row in the Employees tab. "External"
-            # is for people who are not on our payroll at all.
-            profile_type=ProfileType.INTERNAL,
-            candidate_profile_id=profile.id,
-            department_id=getattr(profile, "department_id", None),
-            # The employee record's joining date is the KARNEX one (0088) —
-            # payroll starts when they join us, not when the customer onboards
-            # them onto the project. The offer's date is the fallback for
-            # profiles saved before that field existed.
-            date_of_joining=(getattr(profile, "karnex_onboarding_date", None)
-                             or getattr(offer, "joining_date", None)),
-            # HR's offered CTC (0116), else the approved terms, else what they asked.
-            current_ctc=employee_ctc(profile, offer) or candidate.expected_ctc,
-            cv_url=candidate.cv_url,
-            experience_years=candidate.experience_years,
-            date_of_birth=getattr(candidate, "date_of_birth", None),
-            gender=getattr(candidate, "gender", None),
-            work_location=getattr(candidate, "city", None),
-            role_title=getattr(candidate, "roles", None),
-            designation_id=(getattr(profile, "designation_id", None)
-                            or getattr(candidate, "designation_id", None)),
-            personal_email=(candidate.email or None),
-            employee_code=(emp_ref[:32] or None),
-        )
-        # Everything else HR filled before Joined (offer letter ref, customer
-        # onboarding date, relocation, HR-verified experience, the customer's
-        # work location) — the same map the existing-employee path applies.
-        apply_profile_to_employee(emp, profile)
-        db.add(emp)
-        db.flush()
-        return emp
+        with db.begin_nested():
+            employee = _employee_for_joined_profile(db, profile)
+            db.flush()   # a UNIQUE clash must surface HERE, inside the savepoint
+        return employee
     except Exception:
         logger.warning("ensure_employee_for_joined_profile failed for profile %s",
                        getattr(profile, "id", "?"), exc_info=True)
         return None
+
+
+def _employee_for_joined_profile(db: Session, profile: CandidateProfile):
+    """The body of `ensure_employee_for_joined_profile` — may raise; the caller
+    holds the savepoint."""
+    from models import Employee, OfferHistory, ProfileType
+    from services.hr_offer import employee_ctc
+
+    candidate = db.get(Candidate, profile.candidate_id)
+    if candidate is None:
+        return None
+    offer = db.execute(
+        select(OfferHistory).where(OfferHistory.profile_id == profile.id)
+        .order_by(OfferHistory.id.desc())
+    ).scalars().first()
+    emp_ref = (getattr(profile, "employee_ref", None) or "").strip()
+
+    existing = db.execute(
+        select(Employee).where(Employee.candidate_profile_id == profile.id)
+    ).scalars().first()
+    if existing is None and emp_ref:
+        # An EXISTING employee (11 Sep 2026, user scenario: an internal
+        # trainee who cleared the customer rounds) is identified by the
+        # Emp ID HR typed in the Workflow section — that record is
+        # updated (designation, department, joining date …), never
+        # duplicated.
+        existing = db.execute(
+            select(Employee).where(func.lower(Employee.employee_code) == emp_ref.lower())
+        ).scalars().first()
+    if existing is None:
+        # An internal candidate applied with their OWN address, which the
+        # Employees record keeps as the personal email (29 Sep 2026: the
+        # RMG Desk already calls them internal on this key — the join
+        # must update that record, not create a second one). Same-name
+        # guard as the official-email match below.
+        own = (candidate.email or "").strip().lower()
+        if own and "@import.karnex.in" not in own and "@noemail" not in own:
+            match = db.execute(
+                select(Employee).where(func.lower(Employee.personal_email) == own)
+            ).scalars().first()
+            if match is not None and ((match.first_name or "").strip().lower()
+                                      == (candidate.first_name or "").strip().lower()):
+                existing = match
+    if existing is not None:
+        _sync_employee_from_joined_profile(db, existing, profile, candidate, offer)
+        return existing
+    # The OFFICIAL mailbox HR issued before Joined is the employee's address
+    # (0090, user decision) — the candidate's own email is their personal
+    # one and is kept as such below. Older profiles with none recorded
+    # fall back to the candidate email as before.
+    official = (getattr(profile, "official_email", None) or "").strip().lower()
+    email = official or (candidate.email or "").strip().lower()
+    # Placeholder addresses (import/no-email resumes) are not real emails,
+    # and employees.email is UNIQUE — synthesize a stable local address.
+    if not email or "@import.karnex.in" in email or "@noemail" in email:
+        email = f"candidate{profile.candidate_id}@pending.karnex.local"
+
+    by_email = db.execute(
+        select(Employee).where(func.lower(Employee.email) == email)
+    ).scalars().first()
+    if by_email is not None:
+        # Same person (a re-hire) → reuse. A DIFFERENT name on that email
+        # (2 Sep 2026: a candidate entered with a shared mailbox such as
+        # it_support@) must not be silently merged into that employee —
+        # the joiner would never appear in the Employees tab. Create them
+        # under a placeholder address instead; HR corrects the email.
+        same_person = (
+            (by_email.first_name or "").strip().lower()
+            == (candidate.first_name or "").strip().lower()
+        )
+        if same_person:
+            _sync_employee_from_joined_profile(db, by_email, profile, candidate, offer)
+            return by_email
+        email = f"candidate{profile.candidate_id}@pending.karnex.local"
+
+    if emp_ref and db.execute(
+        select(Employee.id).where(func.lower(Employee.employee_code) == emp_ref.lower())
+    ).first():
+        emp_ref = ""   # taken by someone else — leave blank for HR to fix
+
+    emp = Employee(
+        first_name=(candidate.first_name or "Candidate")[:120],
+        last_name=(candidate.last_name or None),
+        email=email[:255],
+        phone=(candidate.phone or None),
+        # INTERNAL (2 Sep 2026, user decision): a joined candidate is a
+        # Karnex employee on Karnex payroll, deployed to the customer —
+        # the same as every other row in the Employees tab. "External"
+        # is for people who are not on our payroll at all.
+        profile_type=ProfileType.INTERNAL,
+        candidate_profile_id=profile.id,
+        department_id=getattr(profile, "department_id", None),
+        # The employee record's joining date is the KARNEX one (0088) —
+        # payroll starts when they join us, not when the customer onboards
+        # them onto the project. The offer's date is the fallback for
+        # profiles saved before that field existed.
+        date_of_joining=(getattr(profile, "karnex_onboarding_date", None)
+                         or getattr(offer, "joining_date", None)),
+        # HR's offered CTC (0116), else the approved terms, else what they asked.
+        current_ctc=employee_ctc(profile, offer) or candidate.expected_ctc,
+        cv_url=candidate.cv_url,
+        experience_years=candidate.experience_years,
+        date_of_birth=getattr(candidate, "date_of_birth", None),
+        gender=getattr(candidate, "gender", None),
+        work_location=getattr(candidate, "city", None),
+        role_title=getattr(candidate, "roles", None),
+        designation_id=(getattr(profile, "designation_id", None)
+                        or getattr(candidate, "designation_id", None)),
+        personal_email=(candidate.email or None),
+        employee_code=(emp_ref[:32] or None),
+    )
+    # Everything else HR filled before Joined (offer letter ref, customer
+    # onboarding date, relocation, HR-verified experience, the customer's
+    # work location) — the same map the existing-employee path applies.
+    apply_profile_to_employee(emp, profile)
+    db.add(emp)
+    db.flush()
+    return emp
 
 
 def upsert_skill_evaluations(db: Session, profile: CandidateProfile,
@@ -2637,7 +2650,7 @@ def ta_decision(db: Session, profile: CandidateProfile, decision: str,
     screen   → RMG screening Pending + everyone who may screen is told
                (`notify_rmg_new_applicant`); a hold is lifted on the way.
     hold     → parks the candidate (`budget_status = TA_Hold`): off the
-               Screening Desk, status "On Hold". Reason optional.
+               RMG Desk, status "On Hold". Reason optional.
     release  → back to where they were.
     reject   → Rejected through `perform_transition` (same checks, log and
                notifications as any rejection) + a `TA_REJECTED` row, so the
@@ -2768,7 +2781,7 @@ def send_for_screening(db: Session, profiles: list[CandidateProfile], user,
                        note: str | None = None) -> tuple[list[CandidateProfile], list[dict]]:
     """TA hands candidates to RMG / GM (the "Technical Screening" button).
 
-    Stamps screening Pending (the Screening Desk's queue), lifts a TA hold and
+    Stamps screening Pending (the RMG Desk's queue), lifts a TA hold and
     logs `SENT_FOR_SCREENING`. Everyone who may screen hears ONCE: one notice
     per candidate for a single send, one summary for a batch — fifty bell rows
     for one bulk upload would be noise. Returns (sent, refused[{profile_id,
@@ -2795,7 +2808,7 @@ def send_for_screening(db: Session, profiles: list[CandidateProfile], user,
                      f"{actor} sent the candidate for Technical Screening"
                      + (f": {clean}" if clean else ""))
         sent.append(profile)
-    # ATS the moment a candidate reaches the Screening Desk (30 Sep 2026, user
+    # ATS the moment a candidate reaches the RMG Desk (30 Sep 2026, user
     # ask) — RMG / GM open the row to a score, not "Not scored". A small send
     # is scored inline (each scan savepointed, never fails the send); a larger
     # batch is scored after commit by the caller (`score_profiles_in_background`).

@@ -7,7 +7,7 @@
 > the dated note further down for the detail. The frontend file (`F:\AI-Interview-Model-F-V2\CLAUDE.md` §0) carries a
 > short copy and points here. Keep both in step.
 
-**Last updated:** 20 Nov 2026, end (a received amount already mapped to invoices can be MOVED to another branch of the same customer — Move to another branch / Edit receipt ▸ Branch; the invoices stay mapped and keep their own branch; logged `RECEIPT_BRANCH_MOVED`; no migration, restart). Before: 20 Nov 2026, latest (employment type: Full-Time · Part-Time · Contract / Consultant · Intern — "consultant" read as Contract; the Employees list shows and filters it; no migration, restart). Before: 20 Nov 2026, closing (map money FROM the Invoices list — `routers/crm/receipt_mapping.py`: `GET /api/receipt-mapping/options` + `POST /api/receipt-mapping` put cash from a received amount on account (or a new one) and TDS from Received TDS (existing / new) or booked pending on ticked invoices of one customer, in one transaction; the CEO money words gain **Received (Ex. Tax)** / **Due (Ex. Tax)** — they add up to Revenue (Ex. Tax), a paid invoice counts its whole value before GST; no migration, restart). Before: 20 Nov 2026, latest-final (Admin / CEO delete an employee in one step — `services/crm_delete.purge_employee` removes their assignments, timesheets, leave applications, leave ledger and balances; a tax invoice from their timesheets still blocks; HR keeps the plain-words 409; no migration, restart). Before: 20 Nov 2026, after final (Invoices opens on an **All** tab with a Stage filter + every other filter; **Invoices** in the sidebar right under Projects; `stage` takes a CSV; no migration, restart). Before: 20 Nov 2026, final (Map invoices finds EVERY invoice by number / PO / employee / project — `GET /api/customer-receipts/{id}/find-invoices` says why an invoice is not in the receipt's list (another branch / another customer / paid / Proforma); allocate takes `other_branches` (map across branches) and `move_receipt` (a receipt that pays nothing yet moves to the invoices' customer / branch, logged); no migration, restart). Before: 20 Nov 2026, very last (the CEO Finance tab's two views reconcile — the cash view splits mapped money into **paid this period's invoices / paid earlier invoices** (`cash_this_period` / `cash_earlier`), and `money` carries `cash_month.due_breakdown` (`due_tds_expected` / `due_tds_booked` / `on_account` / `total_due_net`); the dashboards re-read within a minute and at once after Finance maps money; no migration, restart). Before: 20 Nov 2026, last (migration **0156**, run `alembic upgrade head`: invoice step 4 is now
+**Last updated:** 26 Nov 2026, latest (no migration, restart: **failed sign-ins answer a real status** — `/auth/login` 401 wrong credentials · 400 missing · 403 deactivated, `/auth/register` 409 duplicate · 400 other, body `{error, code}` (`main._auth_failure`); A10 closed; F-V2 `core.js` no longer signs out on a login 401, `app.js?v=61`). Before: 26 Nov 2026, last (no server change, F-V2 only: the candidate page never shows how many questions the interview has — the strip shows only questions asked so far, "Question N" never "of M", the rules page names the kinds without counts, live voice is not told the total; `app.js?v=60`; see F-V2 `CLAUDE.md`). Before: 26 Nov 2026, Employees round (migration **0163**, run `alembic upgrade head`, restart: **Joining Documents** — an HR-only checklist per employee that Admin / CEO keep (`services/joining_documents.py`, `routers/crm/joining_documents.py`, files never served by `/api/crm-files`); `employees.based_location`; the Employees list's **On the bench** leaves out people filed under a group that does not count as bench (Management, Internal staff …) and the dropdown lists every group (`deployment=group:<id>|grouped`); HR may file people into groups from the list (`bench.py` `GROUP_READ / GROUP_WRITE`)). Before: 26 Nov 2026, after the bug-fix round (no migration, restart: **Pending work friendlier** — `pending_billing` sorts `customer` / `project` (the page groups by them) and `meta.wait_buckets` (under_3 · d3 · d15 · d30, counted without the waiting filter); F-V2 redesigned the tab and removed Projects ▸ Invoices). Before: 26 Nov 2026, bug-fix round (migration **0162**, run `alembic upgrade head`, restart: **six bug-scan fixes + one invoice number once** — `/hr/database` is Admin / CEO only and never returns the DSN (`auth_db.describe_db_target`); every Interview Platform staff endpoint (`/hr-records`, `/hr/dashboard`, `/hr/interviews/*`, `/hr-record/*`, `/report`, `/hr/schedules*`, `/proctor/report`, Integrity, `/job/configs`, `/masters/*`, `/setup`, `/extract-skills`) goes through `main._require_hr_staff` — a CRM login needs TA / HR / RMG (or the page grant / the screening approval; delete = TA / HR at Edit), so Sales / Finance / GM-without-grant / HM / Interviewer no longer pass on the legacy 'hr' role; candidate routes use `crm_deps.staff_crm_role` (employee-only refused); undoing / deleting received TDS gives the money back to its Received TDS entry (`tds.return_to_tds_receipts`); `pe_period_bounds` ends at the exit date / project last working day even before the exit is applied; the Joined employee step runs in a flushed savepoint; an invoice number may exist ONCE — case, spaces and dash look-alikes ignored, Proforma numbers included, 409 naming the invoice that holds it (`finance.ensure_unique_invoice_number`), `GET /api/invoices/number-check`; 0162 adds the DB index and restates Received TDS). Before: 26 Nov 2026, very last (no migration, restart: **Invoices ▸ Pending work** — every timesheet / Proforma not yet a tax invoice at the step it is stuck on (no timesheet · not submitted · rejected · waiting for approval · Proforma to raise · Proforma returned · Proforma with Finance), `services/pending_billing.py`, `GET /api/invoices/pending-work[?format=csv]` behind `finance.PENDING_READ`; sub-tab `invoices.Pending`). Before: 26 Nov 2026, latest (no migration, restart: **an employee-only login is refused the Interview Platform's staff pages** — `enforce_roles`, `_require_interview_report_reader`, `_require_user(…, {"hr"})` (cached `_is_employee_only_username`) and the hiring tower answer 403 `employee_scope.PLATFORM_REFUSAL`; **AI Costs borrows its connection from the login pool** (`prompt_logger._PooledConn`) and a sign-in failure is a plain 503, never the DB host). Before: 26 Nov 2026, later (no migration, restart: **an employee-only login (Employee + Interviewer) never reads deal data** — whatever its role grants, `GET /api/opportunities`, an opportunity and its sub-routes (`hiring_managers.ensure_opportunity`) and every requirement read (`requirements.apply_visibility` / `ensure_visible`) answer 403 "Open positions are under My Workspace" (`services/employee_scope.py`); `/api/my-workspace/opportunities` rows carry `opportunity_id` and meta `resume_percent`; F-V2 shows such a login an "Open positions" page on Opportunities). Before: 25 Nov 2026, night (no code change in the app: other PCs could not open `https://192.168.1.87:2020` — the server log showed every request from the host itself, i.e. Windows Firewall dropped them; `start_app.bat` now runs `scripts/lan_access.ps1 -Check` and, when port 2020 is closed or Windows has inbound Block rules for python.exe, asks for admin once (UAC) and runs `-Fix`: an allow rule for TCP 2020 on every network profile + the python.exe block rules disabled; a warning stays on screen if it is still blocked). Before: 25 Nov 2026, evening (no server change: the F-V2 `frontend/` folder was deleted at 16:32 and restored — `rebuild_all.bat` failed with "Frontend builder not found" until it was back; see F-V2 `CLAUDE.md`). Before: 26 Nov 2026 (no migration, restart: **the employee portal in My Workspace** — Home, Open positions (title + JD only) with **Apply** using the employee's Karnex resume, My applications, AI interview reports, Training; never billing; `services/employee_portal.py`, new `/api/my-workspace/*` routes, event `employee.internal_application`; the rules-page block in the screenshot was the stray v3 markup removed on 25 Nov — deploy `frontend/index.html`). Before: 25 Nov 2026, very last (UI only, no server change: Users ▸ Permissions from takes SEVERAL custom roles at once through the existing `POST /api/users/{id}/roles`; `access-source` is no longer called by the dashboard — F-V2 `CLAUDE.md`). Before: 25 Nov 2026, last (migration **0161**, run `alembic upgrade head`: **six sidebar pages are grantable tabs** in Access Control ▸ Roles & permissions — RMG Desk · Careers Applications · E-invoices · Received Amount · Received TDS · Expenses; their data routes also admit the page grant (`crm_deps.page_or`); new sub-tabs Dashboard (Finance · Customer · Sales · People · Billing Tracker · Invoice approvals) · Bench · My Workspace · Customers ▸ Received TDS · Candidates ▸ Interview readiness; the Admin Finance tab loses its three dials — F-V2). Before: 25 Nov 2026, latest (UI only, no server change: Reports ▸ **Revenue / Customer Ledger** — the ledger is a view inside the Revenue card and the Revenue page shows tiles, Invoice tracker and tables, no charts; F-V2 `CLAUDE.md`). Before: 25 Nov 2026, later (migration **0160**, run `alembic upgrade head`: **approach → train → re-interview** — training plans for bench employees and candidates, `services/training_plans.py` + `routers/crm/training.py`; **RMG / GM take a bench employee's AI interview from the plan** (practice or re-interview on the plan's skills, score read back lazily); **Talent Pool** Ready to place · re-engagement email · Keep up to date · Duplicates merge (`services/talent_more.py`); **Bench insights** cost a day · 30+ days escalation · roll-offs matched to positions · skill gap · share resume with Sales (`services/bench_insights.py`, public signed resume link); shared matcher `services/position_match.py`). Before: 25 Nov 2026 (no migration, restart: **a template can allow a phone / tablet** — `services/interview/device_policy.py` (`weights.devices.allowPhone`), verify / login pass `allow_phone` to `device_class.handheld_block`, the rules page gets `devices`, phone integrity events `phone_interview` · `split_screen` (strike) · `orientation_changed` · `camera_interrupted`, rows carry `device`; **"Screening Desk" is now "RMG Desk"** in every label and message — route key `screening-desk` unchanged). Before: 24 Nov 2026, latest-last (no migration, restart: **change a project's START date** from Edit project — `services/project_start_date.py`, `GET|PUT /api/projects/{id}/start-date`; the start is the team's earliest onboarding, an earlier start moves the chosen people's onboarding / billing date / first rate / history and opens Draft timesheets from that month; the Edit-project "Last working day" step is replaced by it). Before: 24 Nov 2026, after closing (UI only, no server change: **Edit project opens on a "Project Dates" step** — the last working day with Change last working day / Set last working day, saved at once through the existing end-date / close routes; F-V2 `CLAUDE.md`). Before: 24 Nov 2026, closing (no migration, restart: **one download name for every invoice copy** — the invoice payload carries `file_stem` / `einvoice_file_stem` = `<Employee>_<number>` (`tax_invoice.file_stem`, `finance.download_names`), so the on-screen "Tax Invoice (PDF)" no longer saves `TaxInvoice_<no>.pdf`; the customer page's **Received Amount is branch-wise** — UI only, F-V2 `CLAUDE.md`). Before: 24 Nov 2026, final (migration **0159**, run `alembic upgrade head`: **change a project's last working day** — `services/project_end_date.py`, `GET /api/projects/{id}/end-date-preview`, `PUT /api/projects/{id}/end-date`; a later day brings the team back and opens Draft timesheets from the old last day; **invoice amounts** — the invoice page / PDF / Word now total the STORED line amounts (not qty × rate), and Admin / CEO correct an invoice's amounts by hand, `services/invoice_amounts.py`, `PUT /api/invoices/{id}/amounts` + `…/amounts/undo`). Before: 24 Nov 2026, latest (no server change: the Talent Pool gains a **Cards | List** switch — F-V2 `CLAUDE.md`). Before: 24 Nov 2026, last (no migration, restart: **Invoice tracker on the Revenue page** — one row per tax invoice of the period in Finance's sheet layout, `services/revenue_invoice_tracker.py`, `GET /api/reports/revenue/invoice-tracker[?format=xlsx]`, and the Excel pack opens on that sheet). Before: 24 Nov 2026, later (no migration, restart: **Talent Pool like a job board** — "Added in the last N days", current / expected CTC ranges, "has a mobile", "Newest added", notice "serving"; cards show mobile, notice / LWD and when added; **skills asked on every reject** (TA · RMG / GM screening · AI L1 · Submit-to-Sales verdict) and written through the pool's skill route; **Suggested Candidates for RMG / GM** (`create_profiles_gate` now `screener_or`) and more accurate — interviews with us add +5 / −5; **Candidates ▸ Interview readiness** `GET /api/candidates/readiness`, read-only over existing interviews, `services/candidate_readiness.py`). Before: 24 Nov 2026 (migration **0158**, run `alembic upgrade head`: **Bench groups** — RMG / GM move management / internal staff / not-deployable people OFF the Bench tab into a group (nobody deleted; seeded groups + their own; `suggest_group_key` proposes them), `GET|POST /api/bench/groups`, `POST /api/bench/move`; the Talent Pool no longer offers them. **Talent Pool groups** — shared shortlists with skills + an optional position, the group page scores every member against it (`services/talent_groups.py`); **+ Skill** on a candidate (`POST /api/talent-pool/candidates/{id}/skills`, master skill created if new); multi-apply / AI review open to **RMG / GM** (`APPLY_GATE`), matching positions to a GM). Before: 23 Nov 2026 (migration **0157**, run `alembic upgrade head`: **Bench & Deployed** for RMG / GM / CEO — every active person with their history, tasks, daily activity and the in-tool resume (`services/bench_desk.py`, `routers/crm/bench.py`); **My Workspace** for every employee login (seeded **Employee** role, `routers/crm/my_workspace.py`); ONE company resume format rendered to Word / PDF named after the person (`services/employee_resume.py`)). Before: 21 Nov 2026 (Partially paid = CASH received only — an invoice with ₹0 paid and only TDS booked is Unpaid now, `billing_rules.invoice_stage` / `invoice_stage_case` + the tracker / desk twins; the CEO Finance tab carries `invoice_stages` — the period's invoices by the Invoices tabs' stage + the data-window invoices before the period; no migration, restart). Before: 20 Nov 2026, end (a received amount already mapped to invoices can be MOVED to another branch of the same customer — Move to another branch / Edit receipt ▸ Branch; the invoices stay mapped and keep their own branch; logged `RECEIPT_BRANCH_MOVED`; no migration, restart). Before: 20 Nov 2026, latest (employment type: Full-Time · Part-Time · Contract / Consultant · Intern — "consultant" read as Contract; the Employees list shows and filters it; no migration, restart). Before: 20 Nov 2026, closing (map money FROM the Invoices list — `routers/crm/receipt_mapping.py`: `GET /api/receipt-mapping/options` + `POST /api/receipt-mapping` put cash from a received amount on account (or a new one) and TDS from Received TDS (existing / new) or booked pending on ticked invoices of one customer, in one transaction; the CEO money words gain **Received (Ex. Tax)** / **Due (Ex. Tax)** — they add up to Revenue (Ex. Tax), a paid invoice counts its whole value before GST; no migration, restart). Before: 20 Nov 2026, latest-final (Admin / CEO delete an employee in one step — `services/crm_delete.purge_employee` removes their assignments, timesheets, leave applications, leave ledger and balances; a tax invoice from their timesheets still blocks; HR keeps the plain-words 409; no migration, restart). Before: 20 Nov 2026, after final (Invoices opens on an **All** tab with a Stage filter + every other filter; **Invoices** in the sidebar right under Projects; `stage` takes a CSV; no migration, restart). Before: 20 Nov 2026, final (Map invoices finds EVERY invoice by number / PO / employee / project — `GET /api/customer-receipts/{id}/find-invoices` says why an invoice is not in the receipt's list (another branch / another customer / paid / Proforma); allocate takes `other_branches` (map across branches) and `move_receipt` (a receipt that pays nothing yet moves to the invoices' customer / branch, logged); no migration, restart). Before: 20 Nov 2026, very last (the CEO Finance tab's two views reconcile — the cash view splits mapped money into **paid this period's invoices / paid earlier invoices** (`cash_this_period` / `cash_earlier`), and `money` carries `cash_month.due_breakdown` (`due_tds_expected` / `due_tds_booked` / `on_account` / `total_due_net`); the dashboards re-read within a minute and at once after Finance maps money; no migration, restart). Before: 20 Nov 2026, last (migration **0156**, run `alembic upgrade head`: invoice step 4 is now
 **Admin / CEO approval** — once customer approval, IRN, payment and TDS are all in, Admin / CEO approve and close the
 invoice (`services/invoice_closure.py`, `POST /api/invoices/{id}/closure-approval[/undo]`, bulk, Dashboard tab
 `GET /api/dashboard/invoice-approvals`)). Before: 20 Nov 2026, latest (migration **0155**, run `alembic upgrade head`: **Received TDS** —
@@ -57,7 +57,7 @@ Sourcing and show in TA's default list. Earlier 5 Nov: drill-page month bars lis
 project band; TA / Hiring Manager workload + a suggested pick in the Assign dialog; careers applications name their
 channel + a channel analysis; the Karnex JD drafted from the customer's JD, downloadable as PDF / Word). 4 Nov: received
 never above billed, Predicted every month, release / extension dates, internal candidates skip HR, Expenses, TDS, reopen
-& resume. **State:** migration head **0156** (20 Nov; 0155 / 0154 earlier the same day) (6 Nov; 0152 before). The shell came back late on 5 Nov and the
+& resume. **State:** migration head **0163** (26 Nov, Employees round; 0162 the bug-fix round; 0161 on 25 Nov, last; 0160 earlier the same day; 0159 on 24 Nov; 0158 the same day; 0157 on 23 Nov; 0156 on 20 Nov) (6 Nov; 0152 before). The shell came back late on 5 Nov and the
 suites were run from /tmp copies (18 Nov, latest: backend 2,423 pass / 3 skipped; 6 Nov: 2,379 pass / 3 skipped); earlier backend 2,356 pass / 3 skipped (only the known `test_public_invoice_qr` fails); F-V2
 `tsc` green, vitest 392 with only the two known failures (`brand.test` needs the runtime pages, `opportunitySchema`
 "Remote"). Nothing is committed since `dd61630`, so **commit the working tree.**
@@ -229,6 +229,8 @@ Roles:
 - Assign TAs / Hiring Managers shows each person's workload and suggests one (advice only, 5 Nov 2026).
 - Careers applications carry their channel; the Careers link card analyses channels (5 Nov 2026).
 - Careers Applications tab (TA · RMG · GM): every public applicant with channel, position, facts and status (6 Nov 2026).
+- Bench & Deployed (RMG · GM · CEO) + My Workspace (every employee) + the company resume format (23 Nov 2026).
+- Bench groups (management / internal staff off the bench) + Talent Pool groups, skill tags, fit check & direct apply for RMG / GM (24 Nov 2026).
 
 **Insight**
 - Revenue report v3, CEO dashboard (5 tabs + drill pages), Billing Tracker, hiring control tower.
@@ -250,7 +252,6 @@ Roles:
    - A1–A3: invite login trusts `session_status`; `/verify` re-binds a device; email-only verify.
    - A5 `/report` ownership.
    - A9 `/proctor/*` ownership.
-   - A10: auth failures answered as 200.
    - C3 `/setup` lock.
 3. **Need a decision:**
    - D: two security-header middlewares.
@@ -4957,6 +4958,136 @@ priced (AI Costs starts again from the restart). **`auth_db.default_db_target()`
 normalised, else encoded `DB_*` with no sslmode added — exactly the URL logins used, else the SQLite file); all four call
 it. **Never build the legacy DSN by hand again.** Deploy: restart.
 
+**26 Nov 2026 (later) — an employee sees open roles, never the pipeline (`tests/test_employee_scope.py` 5,
+`test_employee_portal` re-pinned; no migration):** screenshot report — Avinash Mali (roles Employee + Interviewer) opened
+Opportunities and got the Sales pipeline: customers, budgets, the CTC slab, Time & Material / Commercial details.
+`services/employee_scope.py`: PURE `employee_only(user)` = the roles HELD (`held_roles`) include "employee" and are all in
+`EMPLOYEE_ONLY_ROLES` (employee · interviewer), never Admin / CEO; `refuse_employee_only(user)` → 403 `REFUSAL` ("Open
+positions are under My Workspace ▸ Open positions …"). Called first in `list_opportunities`,
+`hiring_managers.ensure_opportunity` (opportunity detail, activity log, suggested candidates) and
+`requirements.apply_visibility` / `ensure_visible` (every requirement list / detail / sub-route) — so a role grant can never
+open deal data to an employee. Someone who also holds a built-in role, GM, Hiring Manager … keeps their own view.
+`employee_portal.open_roles` rows add `opportunity_id` (so an old opportunity link opens the right role) and
+`GET /api/my-workspace/opportunities` meta adds `resume_percent`. Deploy: restart.
+
+**26 Nov 2026 (latest) — employee-only logins off the staff report pages; AI Costs through the login pool
+(`tests/test_employee_scope.py` now 8, `tests/test_ai_cost_store_connection.py` 2; no migration):** three screenshot asks.
+(1) An Employee + Interviewer login pressed **Reports** and got every candidate's AI report. `services/employee_scope.py`
+adds PURE `names_are_employee_only(names)` + `PLATFORM_REFUSAL`; `crm_deps.enforce_roles` (every iv-tab gate),
+`main._require_interview_report_reader` and `main._require_user` when the gate is exactly `{"hr"}` (dashboard, schedules,
+records, interview detail / delete — `_is_employee_only_username`, cached 60 s, a lookup failure answers False) refuse such
+a login with 403; their own reports stay `/api/my-workspace/interviews`. `GET /api/dashboard/hiring` calls
+`refuse_employee_only` (an employee's Dashboard is about them). (2) ⚠️ AI Costs read "password authentication failed for
+user karnex_app … no pg_hba" while logins worked: logins borrow from `auth_db`'s connection pool opened at start-up, while
+the AI-call log opened a NEW connection on every read / write, so it failed first whenever the database refused new
+sign-ins (password changed after start, connection limit). `prompt_logger._connect` now borrows from the same pool
+(`auth_db._get_pg_pool`) through `_PooledConn` (`close()` rolls back and hands it back; a full / broken pool falls back
+to a direct connection); the log writer and table init use it too (the old `with pg.connect()` never closed its
+connection). `routers/crm/ai_costs.is_connection_failure` turns a sign-in / connect failure into **503
+`STORE_UNREACHABLE`** (plain words, no host / user). If it still fails after a restart, the `DB_PASSWORD` / `AUTH_DB_URL`
+on the server no longer matches the database. Deploy: restart.
+
+**26 Nov 2026 (very last) — Invoices ▸ Pending work (`tests/test_pending_billing.py` 4; no migration):** user ask —
+"one tab in Invoices with the invoices pending after the Proforma is generated and the timesheets pending for
+approval, with all filters, so we see which employee's timesheet is waiting without opening each project".
+**`services/pending_billing.py`** — `collect_rows(db, today=)` builds one row per piece of work that is not yet a tax
+invoice, in a fixed number of batched queries (projects / customers / branches / opportunity owners once; sheets in the
+data window with their entry totals, latest `TS_SUBMITTED` / `TS_REJECTED` / `TS_CREATED` activity and their invoices in
+three grouped queries; Proformas in the window; active assignments vs existing sheets in one set). `STAGES` (key ·
+label · whose move): `not_created` (an ENDED month an active assignment owes with no sheet — `owed_months`, never the
+running month) · `not_submitted` (Draft whose period has ended) · `rejected` (+ reason) · `awaiting_approval`
+(Submitted, waiting since `submitted_at`) · `to_raise` (Approved, `billing_progress(None, …)` not fully billed — whole
+sheet, or "Part billed — ₹x still to raise"; a sheet whose only Proforma was returned is the returned row) · `returned`
+(Proforma with `returned_at`, Finance's reason) · `proforma` (live Proforma, Finance to issue). Customer = PO's else
+project's (`invoice_customer_id`), branch = project's else PO billing branch, month = the WORK month, `waiting_days`
+from the step's own date, `by_name` (submitter / rejecter / approver / returner via `revenue_report._user_names`),
+`owner` = the deal's Sales person. PURE `filter_rows` (customer · branch (0 = none) · project · employee · owner · month ·
+waiting_min · search over employee / Emp ID / project / customer / branch / PI / PO / owner), `stage_counts` (taken
+AFTER the filters, BEFORE the stage), `row_options` (from every row, so a pick never empties its own dropdown),
+`sort_rows` (waiting · newest · amount · employee · month), `to_csv` (formula-safe). Route
+**`GET /api/invoices/pending-work`** (stage CSV + the filters + sort / page / limit ≤ 100; `format=csv` = every
+filtered row) declared BEFORE `/invoices/{invoice_id}` (pinned); gate **`PENDING_READ`** = `INV_READ`, else (403 only)
+whoever `user_may` `timesheet.approve` / `timesheet.generate_invoice` / `invoice.convert_proforma` or holds the
+Timesheets page grant — never an employee-only login; `meta.can {approve, raise, convert}` + `data_start`. Read-only:
+every action stays on the timesheet / invoice page. `access_registry.SUB_TABS["invoices"]` += `Pending`. Deploy: restart.
+
+**26 Nov 2026 (bug-fix round) — the scan's six fixes + one invoice number once, migration 0162, head is now 0162
+(`tests/test_nov26_security_and_billing_fixes.py` 17; `test_midmonth_timesheet` re-pinned):**
+(1) **`/hr/database`** — `auth_db.describe_db_target(target)` ("postgresql · karnex", never user / password / host) is
+the snapshot's `target` and the startup log's; the route and `/hr/diagnostics/answer-integrity` are Admin / CEO only
+(`_require_hr_staff(request, roles=(), legacy_ok=False, screener_ok=False)`). The dashboard never called it.
+(2) ⚠️ **Every CRM login is ALSO a legacy `role = 'hr'` user** (`users_admin.create_user` — kept, other legacy routes
+need it), so `_require_user(request, {"hr"})` alone admitted Sales, Finance, a GM, an HM, an Interviewer.
+**`main._require_hr_staff(request, *tabs, roles=("TA","HR","RMG"), mode="view", legacy_ok=True, screener_ok=True)`**
+is now the gate of every staff endpoint: Admin / CEO pass; employee-only → `PLATFORM_REFUSAL`; a role carrying
+Interview Platform grants is judged by them (any of `tabs` at `mode`); else one of `roles`, or (with `screener_ok`)
+whoever screens as RMG; a login with NO CRM role (classic HR user, CRM down) keeps the legacy 'hr' rule; an invite
+token never passes; it also admits a TA whose legacy role is 'candidate'. Wired: `/report`, `/hr-records`,
+`/hr/dashboard` (dashboard or candidates tab), `/hr/interviews/{id}` GET / `/status` PATCH (edit), DELETE + candidate
+delete (TA / HR at Edit, no screener), per-question score exclusion (edit), `/proctor/report`, `/hr-record/{id}`
+(+ download), `/hr/schedule-interview` + `/hr/schedules` DELETE (TA / HR at Edit), `/hr/schedules`, `_integrity_auth`,
+`/job/configs`, `/masters/*`, `/setup`, `/extract-skills`. Left on the bare check (no candidate data): `/interview/ai-engine`,
+`/job/template/sample-questions` (already `_enforce_template_author`). **New staff endpoints must use `_require_hr_staff`.**
+(3) **`crm_deps.staff_crm_role`** = `any_crm_role` + `refuse_employee_only`; replaces `any_crm_role` in `candidates.py`
+(incl. `/{id}/emails` — the AI-interview link + access key), `candidate_profiles.py` (list, detail, activity, offers,
+rounds, status-transition…), `activity_log.py`, `opportunity_attachments.py`, `template_requests.py`, the bulk-ZIP job
+status. `/api/crm-files` stays `any_crm_role` (an Interviewer opens the candidate's CV from My Interviews).
+(4) **`services/tds.return_to_tds_receipts(db, payments)`** — a "TDS received" line mapped from a Received TDS entry
+(`tds_receipt_id`) gives its amount back to that entry's `unallocated_amount` (capped at the entry's amount) BEFORE it is
+deleted; called by `undo_received` (so the invoice-side Undo, `unbook(force=)` and the receipt delete paths) and by
+`crm_delete.undo_invoice_admin` (summary `tds_back_to_received_tds`). 0162 restates every entry as amount − still mapped.
+(5) **`services/timesheets.pe_period_bounds`** ends at `_last_day_owed(pe)` = the earlier of `pe.exit_date` and
+`pe.project.end_date`, whether or not `is_exit` is set — a scheduled close caps `exit_date` at once but applies the exit
+only in the daily job, and a sheet created in between ran to the month end (a Monthly rate billed the full month). This
+is the rule `billing_rules.last_working_day` already used; a planned exit date on a mapping now ends the window too.
+(6) **`candidate_profiles.ensure_employee_for_joined_profile`** runs `_employee_for_joined_profile` inside
+`db.begin_nested()` and FLUSHES there, so a UNIQUE clash (Emp ID, email) rolls back only the employee step and the
+Joined move stands (it used to surface at the caller's commit and fail the whole save).
+(7) **One invoice number, once** (user rule). `services/finance`: PURE `normalize_invoice_number` (trim, collapse spaces,
+dash look-alikes → '-', case kept) and `invoice_number_key` (+ no spaces, upper); `find_invoice_number(db, n,
+exclude_id=)` matches `invoice_number` OR `proforma_number` on the key; `invoice_number_owner` ("Tax invoice X for Uno
+Minda, dated 05 Sep 2026"); **`ensure_unique_invoice_number(db, n, exclude_id=None) -> str`** returns the normalized
+number, 400 when blank, **409** "Invoice number X is already present in the tool — <owner>. Use a different invoice
+number." (was a 400 on the exact text only). Every path stores what it returns: manual create, `PUT /invoices/{id}`
+(`exclude_id`), Proforma → Tax conversion (`exclude_id`, checked before any write), invoice change request (request AND
+approval, `exclude_id`), the Proforma raise / split numbers. `GET /api/invoices/number-check?number=&exclude_id=` →
+`{number, available, taken_by{id, invoice_number, kind, words}}` (INV_READ, declared before `/invoices/{invoice_id}`).
+**0162**: unique index `uq_invoices_number_key` on `upper(replace(invoice_number,' ',''))` (Postgres) — when existing
+rows already clash it is NOT created and each clash is printed `[0162]` (rename, then `alembic downgrade 0161` +
+`upgrade head`). Known stale tests still failing (not touched): `test_einvoice_one_page::…word_route…`,
+`test_rmg_tasks::…desk_gate…`, `test_public_invoice_qr`. Deploy: `python -m alembic upgrade head`, restart.
+
+**26 Nov 2026 (after the bug-fix round) — Pending work made friendlier (`tests/test_pending_billing.py` now 5; no
+migration):** `services/pending_billing.py` — `SORTS` += `customer`, `project` (A→Z by the group, longest waiting
+first inside it) so the page can group a paged list; PURE `wait_buckets(rows)` → `{under_3, d3, d15, d30}` (`d*` are
+"at least" counts) returned as `meta.wait_buckets`, counted over every filter but the waiting one (so the 15+ chip
+keeps the 3+ count while 15+ is on). Page redesign + Projects ▸ Invoices removed: F-V2 `CLAUDE.md`. Deploy: restart.
+
+**26 Nov 2026 (Employees round) — Joining Documents, based location, bench groups on the Employees list, migration
+0163, head is now 0163 (`tests/test_joining_documents.py` 5):** five screenshot asks. (1) **Joining Documents**
+(`models/joining_documents.py`): `joining_document_types` (group · name · hint · required · order · active; SEEDED by 0163
+with HR's list in three groups — Previous employment: Last Company Appointment / Appraisal Letter · Last Appraisal & Last 3
+months' salary slips · Last Company Experience Letter; Education: Post Graduation (optional) · Graduation · 10th · 12th;
+Identity Document Collection: Aadhaar · PAN · Photograph; `services/joining_documents.ensure_seeded` re-seeds an empty table)
+and `employee_joining_documents` (one row per employee + document: `files` JSON [{name uuid.ext, original, size,
+uploaded_by_name, uploaded_at}], `status` None | verified | not_applicable, note, checked by / at). PURE `state_of` (verified ·
+not_applicable · received · missing), `summarise` (required / required_done / percent / missing_required). Who:
+`may_see` = HR / Admin / CEO BY ROLE (a grant never widens it), `may_manage` (the list) = Admin / CEO. Files are written to
+`crm_uploads/joining_documents/<employee id>/` and ⚠️ **`/api/crm-files` refuses that folder** (`files.get_crm_file`); they are
+served only by `GET /api/joining-document-files/{employee_id}/{name}` (HR gate, the name must be on that employee's record,
+`Cache-Control: private, no-store`). Routes (`routers/crm/joining_documents.py`, `_MODULES` += it): `GET|POST
+/api/joining-document-types`, `POST …/reorder`, `PUT|DELETE …/{id}` (a document someone gave is hidden, not deleted) ·
+`GET /api/employees/{id}/joining-documents` · `POST …/{type_id}/files` (multipart `files`, ≤ `MAX_FILES_PER_DOCUMENT`=10) ·
+`DELETE …/{type_id}/files/{name}` · `PUT …/{type_id} {mark, note}` (verified needs a file; removing the last file clears
+verified; uploading clears not-needed). Both tables in `DATASETS["employees"]`. (2) **`employees.based_location`** (0163;
+schemas + `serialize_employee`). (3) **Employees list** (`GET /api/employees`): `deployment` = bench (active, no live project,
+NOT in a bench group with `counts_as_bench` false — the Bench & Deployed rule) · deployed · grouped · `group:<id>`; rows carry
+`group`; meta adds `groups` (`bench_desk.groups_list`) and `bench_suggestions` (`bench_desk.bench_suggestions` — bench people
+in no group whose designation / department reads like management / internal staff). `GET /api/employees/{id}` now carries
+`deployment_status`, `current_projects`, `group`. (4) `routers/crm/bench.py` `GROUP_READ / GROUP_WRITE` = the bench gate, else
+the Employees tab (HR) — the groups / move routes, so HR files people from the Employees list. Full suite: 2,546 pass, 3
+skipped (the two known stale tests fail). Deploy: `python -m alembic upgrade head` (0163), restart.
+
 **CLAUDE.md itself:** both repos' files are tracked in git (`git checkout -- CLAUDE.md` restores the committed
 edition); the September notes above exist only in the working tree — **commit them**.
 
@@ -5404,7 +5535,7 @@ Ordered roughly by severity. Everything here is evidenced at a file:line.
 | **A5** | `POST /report` returns the **globally latest submitted session** (`_latest_submitted_session`, `:4121`) regardless of ownership. |
 | **A8** | Device binding is enforced on **2 of 11** candidate endpoints (`/answer`, `/submit`). Not on `/next`, `/candidate/transcribe`, `/candidate/tts`, `/candidate/validate-speech`, `/session-status`, `/interview/violation`, or any `/proctor/*`. |
 | **A9** | `/proctor/violation` and `/proctor/end-session` have **no ownership check**, and `end-session` writes `reports[candidateId]` from a **client-supplied form field** (`:6512`) — one candidate can overwrite another's proctor report. |
-| **A10** | Auth failures return **HTTP 200** with `{"error": …}` (`/auth/login` `:6889`, `/auth/register` `:6839`). |
+| **A10** | ✅ **CLOSED 26 Nov 2026** (401 / 400 / 403 / 409 + `code`). *Was:* Auth failures return **HTTP 200** with `{"error": …}` (`/auth/login` `:6889`, `/auth/register` `:6839`). |
 | **A11** | `/auth/refresh` never re-reads the user — deactivation and role changes don't take effect until the current token expires. |
 | **B1** | 🔴 **`GET /api/prompt-logs/export` is unreachable** — declared at `routers/admin.py:215`, *after* `GET /api/prompt-logs/{log_id}` at `:194`. Every request binds `log_id="export"` → 404. The frontend calls it (`F-V2 src/api/promptLogs.ts:117`); **the export button is broken**. One-line fix: move it above. |
 | **B2** | ✅ **CLOSED 7 Oct 2026** — see the dated note. *Was:* `_should_recover_progress` returned `True` for every terminal status whose report was not `ready`, so a finished interview with no final report was re-finalised every interval, forever (and read in full, in both workers). Recovery now terminates (`recovery_attempts` cap, `recovery_failed`), the filter is in SQL and the listing carries no JSON. |
@@ -5780,3 +5911,376 @@ invoice keeps its own branch), and `RECEIPT_BRANCH_MOVED` goes on the customer's
 use it; `assign-branch` replies "N receipt(s) moved to X · N stays mapped to invoices of another branch" with
 `mapped_across`; another customer's branch is still skipped. Ledger: the on-account part follows the receipt's new branch,
 mapped payments follow their invoices. Module logger `karnex.crm.receipts`. Deploy: restart.
+
+**21 Nov 2026 — Partially paid means cash received; the Finance tab ties to the Invoices tabs
+(`test_invoice_stages_and_receipts` +1 / re-pinned; no migration):** two screenshot reports. (1) Invoices ▸ Partially
+paid listed invoices with ₹0 paid — they had only a TDS deduction booked "pending from client". ⚠️ The stage rule now
+counts CASH only: `billing_rules.invoice_stage` / `invoice_stage_case` (`paid_amount > 0`), `billing_tracker` `money_in`
+and `work_desk._collect_stage` follow; a TDS-only invoice is Unpaid (or Awaiting customer / Pending e-invoice before
+those steps). Paid still includes TDS (payment status Paid). The money words (`money_split`) are unchanged. (2) "We paid
+139 invoices and the CEO dashboard did not move": the Invoices tabs count every invoice since Settings ▸ Billing ▸ Data
+starts from (e.g. March 2026 work), the Finance tab only invoices whose WORK month is in the period (FY 2026-27 from
+April). `executive_dashboard._invoice_stages` (savepointed, `_safe`) → `invoice_stages {period_label, count, stages
+{stage: {count, amount}}, before {from, to, count, stages} | null}` on the Finance payload — the SAME stage rule and
+joins as the tab's figures; PURE `stage_counts`, `RECONCILE_STAGES`. Restart.
+
+**23 Nov 2026 — Bench & Deployed, My Workspace and the company resume, migration 0157, head is now 0157
+(`tests/test_bench_workspace.py`, 7):** user ask — "RMG & GM track bench people with all their previous history: one
+tab with Bench & Deployed; resume, skill set, daily tasks from RMG; every employee gets a login to add their daily
+activity and prepare their resume on our tool in ONE format (the Abhishek Singh.docx sample), file named after the
+person; RMG, GM and CEO see everything." User decisions: logins are created ONE BY ONE in Access Control ▸ Users;
+RMG / GM assign tasks AND the employee writes a daily log; the employee and RMG / GM both edit the resume (every save
+kept); everyone may log, bench people missing today's entry are flagged.
+- **Data (0157):** `employee_tasks` (title · details · priority High/Medium/Low · due date · status Open / In_Progress /
+  Done / Cancelled · progress note · assigned / updated by name · done_at), `employee_daily_activity` (ONE row per
+  person per day: hours · summary · task_ids), `employee_resumes` (one JSON resume per person) and
+  `employee_resume_versions` (every save, newest `MAX_VERSIONS`=30 kept) — `models/bench.py`, FKs `ON DELETE CASCADE`
+  to employees, user ids without FK + names snapshotted; all four in `DATASETS["employees"]`. The **Employee** custom
+  role is SEEDED (`my-workspace: edit` only, department other; skipped when the name exists) and `bench: edit` is added
+  to SAVED tab lists of the built-in RMG role and custom roles named GM (NULL untouched, never lowered).
+- **`services/bench_desk.py`:** who is on the bench is `project_closure.deployment_by_employee` (no live assignment
+  today) — the Employees / CEO People rule. PURE `bench_periods(joined, [(start, end)], today)` = the gaps between
+  assignments (merged; joining → first start; after the last end), `bench_bucket` (0_15 · 16_30 · 31_60 · 60_plus).
+  An exited / switched-off assignment with no date ends at its release date, else its start. `people(db, view, search,
+  skill, bucket, flag)` — ACTIVE employees not past their last working day, one row each: designation · department ·
+  skills · experience · bench since / days / spells / total · current projects (+ release date) · last project ·
+  open / overdue tasks · last activity / logged today · resume % + missing · has login (`login_ids`: `user_id`, else the
+  official mailbox in `registration_data`) — ≈ 8 batched queries; flags `not_logged_today` · `resume_incomplete` ·
+  `tasks_overdue` · `no_login` · `releasing_30`; counts over everyone; bench longest first, deployed by release date.
+  `person()` adds the timeline (projects with rate + bench periods, newest first), education, previous companies, tasks,
+  60 days of activity. Tasks: `create_task` (bell + mail to the person's login, event **`employee.task_assigned`** in
+  `email_flows.EVENTS`, savepointed), `update_task`, `delete_task`, `employee_update_task` (own tasks only, Open /
+  In_Progress / Done, never Cancelled). `save_activity`: today or up to `ACTIVITY_BACK_DAYS`=7 back, never the future,
+  summary ≥ 10, hours 0–24, task ids limited to the person's own. `today_ist()`.
+- **`services/employee_resume.py`:** the format of HR's sample (A4, 1" margins, Calibri; name 18 pt bold #1F4E79,
+  headline 14 pt, contact 10.5 pt, grey rule; PROFESSIONAL SUMMARY · TECHNICAL SKILLS ("Label: items") · PROFESSIONAL
+  EXPERIENCE ("Role | focus" 12 pt bold + bullets) · PROJECT DETAILS ("Project N: title (duration)") · EDUCATION ·
+  CERTIFICATIONS only when filled). The resume is DATA; `render_docx` (python-docx) and `render_pdf` (reportlab,
+  Helvetica) draw it on every download. PURE `clean_resume` (the one validator), `completeness` (8 checks, summary ≥
+  `SUMMARY_MIN`=120), `file_stem` ("Abhishek Singh"). `load` = the saved resume, else `prefill` from HR records (name ·
+  designation / role title · personal email · phone · location · skills · previous companies · Karnex project names
+  — never the customer · education). `save` refuses a blank name and keeps a version. Checked by rendering HR's sample
+  data: the Word file matches the original layout.
+- **Routes:** `routers/crm/bench.py` (`_MODULES` += bench, my_workspace): `GET /api/bench?view=bench|deployed&search=&
+  skill=&bucket=&flag=` · `PUT|DELETE /api/bench/tasks/{id}` (declared BEFORE `/{employee_id}`) · `GET /api/bench/{id}` ·
+  `POST /{id}/tasks` · `GET|PUT /{id}/resume` · `GET /{id}/resume.docx|.pdf` — `screener_or(gated_read/gated_write(
+  "bench", "RMG"))` (RMG by role, a grant, the GM through the screening approval; Admin / CEO always). `routers/crm/
+  my_workspace.py`: `GET /api/my-workspace` (`linked: false` + the reason when the login is no Employees record) ·
+  `PUT /activity/{day}` · `PUT /tasks/{id}` · `GET|PUT /resume` · `GET /resume.docx|.pdf` — `gated_read/write(
+  "my-workspace")` with no role names; the record is `panel_interviews.my_employee_ids` (own record only, billing
+  rates stripped). Downloads answer `Content-Disposition` with the person's name (`filename*=UTF-8''…`).
+- **Registry:** tabs `bench` ("Bench & Deployed") and `my-workspace` (no form — `NO_FORM`), RMG's suggested permissions
+  gain `bench: edit`. To onboard an employee: Access Control ▸ Users ▸ Create user with the Employees record's official
+  email + the **Employee** role. Deploy: `python -m alembic upgrade head` (0157), restart.
+
+**24 Nov 2026 — Bench groups; Talent Pool groups, skill tags, fit check + direct apply for RMG / GM, migration 0158, head is
+now 0158 (`tests/test_bench_and_talent_groups.py` 7; `test_candidate_resumes` re-pinned — the old "only TA may multi-apply"
+test now pins `APPLY_GATE`):** two screenshot asks. (1) "A delete button for an employee who is not useful, or management —
+remove them from here into another group, so we know which department or group they are from." Nobody is deleted. **0158**
+`bench_groups` (key · name UNIQUE · description · color · `counts_as_bench` · sort order) + `bench_group_members` (ONE group
+per employee, CASCADE both ways) — four groups SEEDED (`management` "Management & leadership", `internal` "Internal staff",
+`not_deployable` "Not deployable now" — none count as bench — and `trainees` "Trainees / upskilling", which does);
+`bench_desk.ensure_seeded` re-creates them on an empty table. `services/bench_desk.py`: PURE `suggest_group_key(designation,
+department)` → management (CEO / CTO / director / VP / head of / general manager / "chief … officer" — NOT "Chief Architect")
+· internal (HR / finance / accounts / admin / recruitment / payroll / legal …; department wins) · None; `groups_list` (+ member
+counts), `memberships`, `create_group` / `update_group` (409 on a duplicate name, colour from `GROUP_COLORS`) / `delete_group`
+(members back in the pool), `move_people(ids, group_id|None, user, note)` (None = put back; unknown ids skipped and named).
+`people()` takes view **`groups`** (+ `group_id`): **Bench = on the bench and not in a group that leaves the pool**
+(`_in_pool`); every row carries `group` {id · name · color · counts_as_bench · note · set_by_name · set_at} and, when
+ungrouped, `suggested_group`; counts add `grouped` · `out_of_pool` · `suggested`; the reply adds `groups` and `suggestions`
+(bench people the rule flags). `person()` carries `group`. Routes (`routers/crm/bench.py`, literal before `/{employee_id}`):
+`GET|POST /api/bench/groups`, `PUT|DELETE /api/bench/groups/{id}`, `POST /api/bench/move {employee_ids, group_id|null, note}`
+(BENCH_WRITE). `talent_pool.out_of_pool_employee_ids` — employees in a group that does not count as bench are never offered
+as bench people in search or Match a position. The CEO / Employees "Bench" figures are unchanged (deployment only).
+(2) "Create a skill or group so we can identify the candidate is good for this position with all required details; RMG applies
+directly from here; make the tab interactive." **0158** `talent_groups` (name · description · color · `requirement_id` SET
+NULL · `skills` JSON [{name, must}] · creator) + `talent_group_members` (group, candidate UNIQUE, note, added by).
+`services/talent_groups.py`: PURE `clean_skills`, `coverage(matched, must, nice)` (must-haves double; `missing_must`);
+`create_group` (409 duplicate name; a group made for a position with no skills COPIES the position's skills),
+`update_group`, `may_delete` (creator · RMG / GM / Sales Head · Admin), `add_members` / `remove_member`, `groups_of` /
+`attach_groups` (the chips on every search / position card — one query, savepointed), `member_cards` (the pool's own
+availability rule + `_details`, scored against the group's skills), `position_fit` (first `FIT_MEMBERS`=60: the deterministic
+ATS score of each member's best resume version vs the group's position via `candidate_resumes.score_version`, experience band,
+over budget, an existing candidacy with its derived status), `group_detail` (rows best fit first + summary members · available ·
+all_must · good_fit · applied), `tag_skill(candidate, name, category?)` (master skill found case-insensitively or CREATED; the
+candidate's `candidate_skills` row; `refresh_index` for that candidate so the pool finds them at once). Routes in
+`routers/crm/talent_pool.py` behind `POOL_READ`: `GET|POST /api/talent-pool/groups` (create may carry `candidate_ids`;
+list meta carries `positions`), `GET|PUT|DELETE /groups/{id}`, `POST /groups/{id}/members`, `DELETE
+/groups/{id}/members/{candidate_id}`, `POST /candidates/{id}/skills`; search and positions replies carry `groups` per row.
+`SUB_TABS["talent-pool"]` += `groups`. **Direct apply:** `routers/crm/candidate_resumes.APPLY_GATE` (TA · RMG by role ·
+Admin / CEO · whoever screens as RMG) now gates multi-apply and the AI review (was `role_required("TA")`);
+`GET …/matching-positions` is `screener_or(read_gate)` so a GM reads it. `create_profile_core` already handles an RMG
+applicant (self-shortlisted). Both new table pairs are in `data_backup.DATASETS`. Deploy: `python -m alembic upgrade head`
+(0158), restart, rebuild F-V2.
+
+**24 Nov 2026 (later) — Talent Pool search like a job board, skills on reject, Suggested Candidates for RMG / GM,
+Interview readiness (`tests/test_talent_search_and_readiness.py` 6; no migration):** three screenshot asks.
+(1) **Talent Pool** (`services/talent_pool.py`): `PoolFilters` += `ctc_min_lakh` (expected from), `cur_ctc_min_lakh` /
+`cur_ctc_max_lakh` (current CTC), `added_days` (`Candidate.created_at` within N days — `ADDED_DAYS` 7/15/30/60/90/180),
+`has_phone`; all SQL in `_base_candidates`, in `FILTER_PARAMS` / `filters_to_params` / `describe_filters` /
+`validate_filters` (a CTC filter must be > 0, from ≤ to). Sort `newest` (added first). `NOTICE_FILTERS` += `serving`.
+Bench employees are not added when any of the new filters is on. Card rows add `added_at`, `added_by`,
+`last_working_day`, `serving_notice`. PURE-ish `added_counts(db)` (ONE SUM(CASE) query) → `/meta.added_counts` +
+`added_days`. (2) **Skills on reject** — client-side: every reject dialog posts the new skills to
+`POST /api/talent-pool/candidates/{id}/skills` after the reject succeeds (master skill created if new, index refreshed),
+so a rejected candidate is found by the pool for the next matching position. No server change. (3) **Suggested
+Candidates** (`services/candidate_match.py`): PURE `interview_signal(events, ai_scores, today)` over HELD technical rounds
+(`_TECH_ROUNDS`, NOT_HELD excluded, one savepointed query) + the AI scores in history — a cleared round (Hire / Strong /
+Leaning Hire) or AI ≥ 70 adds `INTERVIEW_PASS_BONUS`=5 (a strength "Cleared Technical L2 with us"); a technical "No Hire"
+within `INTERVIEW_FAIL_DAYS`=180 costs `INTERVIEW_FAIL_PENALTY`=5 (a gap with the feedback). Rows add `in_process`,
+`interview_signal`, `last_working_day`, `serving_notice`, `added_at`. ⚠️ `routers/crm/candidate_profiles.create_profiles_gate`
+is now `screener_or(gated_create(...))` so a GM can Apply from Suggested Candidates / the Talent Pool. (4) **Interview
+readiness** — `services/candidate_readiness.py` + `GET /api/candidates/readiness` (`readiness_read =
+screener_or(gated_read("candidates", TA, RMG, Sales, Sales_Head, HR))`, declared before `/{candidate_id}`). Scope =
+candidates with a finished, not voided AI L1 or a round verdict (`ROUND_LABELS`: technical L1–L4, customer L1/L2, HR),
+newest first, ≤ `SCOPE_CAP`=3000. AI scores come from `auth_db.interview_record_scores(db_target, ids)` — ONE query, a
+small JSON subset of each report (`_READINESS_REPORT_KEYS`, no transcript), fed to `summarize_interview_record` so
+overall / technical / communication equal the profile's AI card. Plus skill ratings (`weak_skills` = rated below the
+level asked) and every candidacy. PURE `readiness_verdict` → ready (technical Hire, or AI ≥ `AI_READY`=70 with
+communication ≥ `COMM_OK`=60) · trainable (AI ≥ 70 but weak communication; AI 50–69; Leaning Hire; cleared with us but the
+customer said no; good communication with a gap) · not_ready · no_score · placed; with `why` and `next_steps` (train on the
+weak skills, re-interview, then a customer round). PURE `round_outcome` (pass / fail words). Filters q · skill · verdict ·
+ai_min · comm_min · technical / customer (passed · leaning · failed · any · none) · interviewed_days · exp · location ·
+notice · ctc_max; sorts best · ai · communication · recent · experience; `meta.counts` per verdict before the verdict
+filter. Nothing stored. Deploy: restart.
+
+**24 Nov 2026 (last) — Invoice tracker on the Revenue page + its Excel sheet (`tests/test_revenue_invoice_tracker.py`, 5;
+no migration):** user ask with Finance's tracker columns. **`services/revenue_invoice_tracker.py`** —
+`invoice_tracker(db, month, period, customer_id=, project_id=, branch_id=)`: one row per ISSUED tax invoice counted in the
+page's period (WORK month, `work_window_clause`; scope via `scope_projects` + `_invoice_filters` — Proformas never), in
+`COLUMNS` order: Resource Name · Billing Month · Expected Revenue · No. Of Days · Rate/day · WeekOff · Holiday · Leave · Extra
+Days · Billed Days · Amount · GST @18% · Total Amount · Invoice No. · Invoice Date · Payment Status · Received Date · Received
+Amount (In Account) · TDS Amount · Diff · Amount Received. Rules (module docstring): day columns from the timesheet's
+`approved_figures` (line + summary; a pre-0075 sheet is read live, ≤ `LIVE_FALLBACK_MAX`=150 per request, savepointed);
+Expected Revenue = a full period at the rate (monthly rate · rate × days · rate × hours × days); No. Of Days = calendar days
+of the sheet window (a date-split part its own days); Rate/day = the invoice's rounded per-day (0148) else the engine's
+per-day; **Leave = leave NOT billed (LOP)**; Extra Days = week-off / holiday work billed; Billed Days = stored per-day days →
+line billed days → Daily qty / Hourly billable days → Amount ÷ Rate/day snapped to ½; Payment Status = **Received** only when
+the invoice reads Paid (cash + TDS + settlement), else **Not Received**; Received Amount = cash (`paid_amount`); TDS =
+`tds_deducted`; Amount Received = cash + TDS; Diff = Total − Amount Received; Received Date = latest cash payment date. A
+manual invoice keeps the money columns (resource = its first line's description) and blank day columns. Rows grouped by
+customer (`groups[].totals`) + grand `totals` (money sums, invoices, received / not_received). PURE `day_columns`,
+`payment_columns`, `expected_revenue`, `snap_days`, `month_label`, `window_label`, `totals`. **Excel**:
+`revenue_export.tracker_sheet(wb, tracker)` — title row, Finance's header (navy, wrapped), a customer heading row, the rows
+(DD-MM-YYYY dates, 2-decimal money, Received green / Not Received red), the customer's total, a navy grand total; frozen at
+B3. `build_tracker_workbook(tracker)` (the table's own download) and `build_revenue_workbook(report, placements, tracker)`
+(the Excel pack now OPENS on "Invoice tracker"). Route `GET /api/reports/revenue/invoice-tracker` (`REVENUE_READ`, same
+params as the page; `format=xlsx` → the file `karnex-invoice-tracker-<period>.xlsx`). Deploy: restart.
+
+**24 Nov 2026 (latest) — Talent Pool Cards | List (no server change):** the Talent Pool reads the same
+`GET /api/talent-pool` / `…/positions/{id}` payloads as a table too; see F-V2 `CLAUDE.md`.
+
+**24 Nov 2026 (final) — change a project's last working day; invoice amounts match the issued invoice, migration 0159,
+head is now 0159 (`tests/test_project_end_date.py`, `tests/test_invoice_amounts.py` 5):** two screenshot asks.
+(1) **Project dates** — a project closed on 30 Jun 2026 ("PO ended and did not renew") could not be extended: Edit project
+has no date and Close project refuses a closed project. `services/project_end_date.py`: PURE `months_between`,
+`new_exit_date(current, old_end, new_end, planned)`; `preview(db, project, new_end)` (who moves, which months get Draft
+sheets, what blocks an earlier day) and `change_end_date(db, project, new_end=, reason ≥ 10, user=)`. **Later day**:
+every assignment that ended ON the old last day runs to the new day (or its own earlier plan from
+`closure_capped_exits`); new day still to come → back on the project (not exited, active), project Active, close
+scheduled again (the daily job closes it after the new day); new day gone → stays closed, exits + Project History move.
+Then every month from the old last day to min(new day, this month) gets a **Draft** timesheet with its days
+(`routers/crm/timesheets.new_draft_sheet`) and a Draft / Rejected sheet of the old last month gains its missing days
+(`add_missing_days`). **Earlier day**: assignments capped, untouched later sheets removed (`drop_sheets_after_end`), days
+after it leave the Draft sheet; a Submitted / Approved / invoiced sheet holding later days blocks (409 naming it). Logged
+`PROJECT_END_DATE_CHANGED` on the customer Activity Log. Routes `GET /api/projects/{id}/end-date-preview?end_date=`
+(`read_projects`) and `PUT /api/projects/{id}/end-date {end_date, reason}` (`close_projects` = the `project.close`
+action). (2) **Invoice amounts** — reported: three UNO MINDA invoices read ₹3.34 / ₹19.86 / ₹11.60 different from the
+invoice issued (e.g. ₹3,22,541.00 shown, ₹3,22,537.66 issued). ⚠️ Cause: the invoice page (`serialize_invoice` →
+`compute_karnex_gst(items=_items_from_lines(lines))`) and every renderer (`map_crm_invoice_to_tax_invoice`, only line 0
+had `amount_override`) recomputed the sub-total from qty × rate — a part month bills days × per-day to the paisa while
+qty is kept to 4 decimals. `finance._items_from_lines` now carries the STORED `line.amount` as `amount_override` and the
+mapper sets it on every line, so screen = PDF = Word = stored. For an invoice issued outside Orbit with other figures:
+**`services/invoice_amounts.py`** — PURE `gst_parts`, `figures`, `problems` (sub-total > 0; CGST + SGST equal, or IGST, not
+both; GST within 0.5 % + ₹1 of 18 %; round-off ≤ ₹100), `spread_on_lines` (the last line absorbs the change, else lines
+scale), `gst_block_with_override`, `payload`; `correct_amounts(db, inv, sub_total=, cgst=, sgst=, igst=, round_off=,
+reason ≥ 10, user=)` writes **`invoices.amount_override`** (0159, JSONB: the figures + reason · by · at · `previous` =
+stored amounts and line amounts before the FIRST correction) and the invoice columns, moves a Tax invoice's PO by the
+sub-total difference (`move_po_drawdown`; a PO that cannot cover more → 409), refreshes balance / status, reports
+`excess_received`, records an Approved `invoice_revisions` row (`changes.amounts`, `kind` corrected / restored) and
+`INVOICE_AMOUNTS_CORRECTED` on the customer Activity Log; `undo_correction` puts everything back. Honoured by
+`finance.apply_round_off` (a later recompute keeps the typed figures), `serialize_invoice` (`gst` block = typed, `manual:
+true`), `tax_invoice.compute_totals` (`Invoice.fixed_totals` → `fixed_totals_of`; HTML, reportlab, Word, e-invoice).
+A revision changing lines or the GST state clears the override (`invoice_revisions._apply`). Routes (`routers/crm/
+finance.py`, **`role_required()` = Admin / CEO only, not template-widenable**): `PUT /api/invoices/{id}/amounts`
+`{sub_total, cgst, sgst, igst, round_off?, reason}` and `POST /api/invoices/{id}/amounts/undo {reason}`; invoice detail
+carries `amount_correction` + `can_correct_amounts`. Deploy: `python -m alembic upgrade head` (0159), restart, rebuild F-V2.
+
+
+**24 Nov 2026 (closing) — one download name for every copy of an invoice (`tests/test_invoice_amounts.py` +1; no
+migration):** screenshot report — "Tax Invoice (PDF)" saved `TaxInvoice_KRSW26-27-158-VS.pdf` while the Word file was
+already `<Employee>_<number>.docx`. The on-screen PDF is built in the browser, which named it itself.
+`services/tax_invoice.file_stem(employee, number, proforma=, einvoice=)` is now the ONE name rule (`pdf_filename` →
+`docx_filename` use it); `routers/crm/finance.download_names(invoice, facet_employee)` — the employee from the FIRST
+line's description (`employee_from_line_description`, the Word file's rule), else the timesheet's employee — and
+`_with_approval` adds `file_stem` / `einvoice_file_stem` to `GET /api/invoices/{id}` (e.g. `Souhan_C_H_KRSW26-27-158-VS`,
+`Proforma_…`, `EInvoice_…`). Pinned: the payload name equals `docx_filename`. Deploy: restart.
+
+**24 Nov 2026 (after closing) — the date change inside Edit project (no server change):** reported — "I cannot change
+the project date; give the option in the Edit Project form". The F-V2 Edit project wizard now opens on a **Project
+Dates** step that calls the SAME routes as the project page: `GET …/end-date-preview` + `PUT /api/projects/{id}/end-date`
+(a project with a last working day) and `GET …/close-preview` + `POST /api/projects/{id}/close` (an open-ended project —
+"Set last working day"). Both still need the `project.close` action and a reason ≥ 10; nothing else changed here.
+
+**24 Nov 2026 (latest-last) — change a project's START date from Edit project (`tests/test_project_start_date.py`
+5; no migration):** user ask with a screenshot — remove the "Last working day" step from Edit project; show the
+project's start date there, let us change it, and from the changed month Draft timesheets appear for the employee
+(old timesheets are needed). A project has no start column: **its start is the team's earliest
+`project_employees.onboarding_date`** (`services/project_start_date.project_start`, PURE). `preview(db, project,
+new_start=None, pe_ids=None)` → `start_date`, `team` (each person: onboarding · billing · exit · `started_with_project` ·
+`picked` — default = started on the current start, or no date: PURE `default_pick`), `data_start`; with a new date also
+`direction`, per-person `people[]` {create · fill · remove · trim · blocked · before_window + `window_note` · refusal},
+`blocked`, `refusals`, `ok`. `change_start_date(db, project, new_start=, pe_ids=, reason=, user=)` moves each chosen
+person's `onboarding_date`, the billing date (PURE `new_billing_date`: blank / same as the old onboarding / earlier
+than a later start → the new start; a deliberate later date stays), the FIRST rate row when it starts after the new
+day (days before the first rate bill ₹0 — `split_period_by_rate`), and the Project History row. **Earlier**: every month
+from the new start through min(today, exit / project end) gets a Draft sheet (`routers/crm/timesheets.new_draft_sheet`,
+oldest first, savepoint each) or, when a Draft / Rejected one exists, its missing days (`add_missing_days`; a
+`period_start_date` equal to the old onboarding is cleared); a Submitted / Approved / invoiced sheet is left alone;
+months before Settings ▸ Billing ▸ "Data starts from" are skipped and named. **Later**: untouched Draft / Rejected
+sheets of months before it are deleted, the start month's Draft loses the earlier days; a locked sheet holding earlier
+days → `StartDateConflict` (409). Refusals (`StartDateError`, 400): no team, nobody moves, a person who left before the
+day, a day after the project's last working day. Logged `PROJECT_START_DATE_CHANGED` on the customer Activity Log
+(reason optional). Routes (`routers/crm/projects.py`): `GET /api/projects/{id}/start-date?start_date=&pe_ids=1,2`
+(`read_projects`) and `PUT /api/projects/{id}/start-date {start_date, pe_ids?, reason?}` (`write_projects` = Sales
+Head · Finance + grants); after the commit the PUT replays leave credit from the new onboarding
+(`backfill_pe_leave_credit_from_onboarding`, best-effort). The last-working-day routes stay (project page buttons).
+Deploy: restart.
+
+**25 Nov 2026 — a template can allow a phone; "Screening Desk" → "RMG Desk" (`tests/test_phone_interview.py` 3,
+`test_desktop_only_invite` re-pinned; no migration; full suite 2,496 pass / 3 skipped):** user ask — some candidates have no
+laptop; RMG sets on the TEMPLATE whether a phone may be used, and the candidate page lays itself out for the phone.
+(1) **`services/interview/device_policy.py`** (PURE): `WEIGHTS_KEY = "devices"`, `clean_config` → `{allowPhone}`,
+`allow_phone(weights)`, `public_config(weights)` → `{allow_phone, phone_rules}` (`PHONE_RULES` — what the candidate is told).
+A template without the key = laptop / PC only, exactly as before. `/job/config` save normalises `weights.devices`.
+(2) `services/device_class`: `is_handheld_request`, `device_kind(headers)` ("phone" · "computer"),
+`handheld_block(headers, *, allow_phone=False)`. `main._invite_allows_phone(record)` (template via the schedule notes; any
+failure = no) is passed by BOTH `/candidate/invite/{t}/verify` and `/login`. `_interview_format` adds **`devices`** (the
+lookup's `schedule.devices` — the page decides phone layout vs "use a laptop" before sign-in). `INTERVIEW_ALLOW_MOBILE=1`
+still switches the rule off for everyone. (3) **Integrity**: `EVENT_TYPES` += `phone_interview` (system, informational —
+the page reports the device once: "Android phone · Chrome · 393×852 portrait"), `split_screen` ("Split screen / floating
+window", focus, 8, **strike**), `orientation_changed` (focus, 1), `camera_interrupted` (face, 4); `summarise` returns
+`device` ("phone" when `phone_interview` was reported) → `_integrity_rows` and the detail carry it. What a phone cannot do:
+share / record its screen (camera + microphone only), full screen (iPhone Safari has none). ⚠️ The recorder needs WebM
+`MediaRecorder` — Android Chrome has it; an iPhone on an older iOS may record nothing (the interview still runs). (4) **RMG
+Desk**: every user-visible "Screening Desk" (notifications, email-flow descriptions, approval labels, desk messages) now
+reads "RMG Desk"; module / route / table names (`screening_desk`, `/api/screening-desk`, `screening-desk`) are unchanged so
+links and bookmarks keep working. Deploy: restart.
+
+**25 Nov 2026 (later) — approach → train → re-interview; Talent Pool round 3; Bench insights, migration 0160, head is
+now 0160 (`tests/test_training_plans.py` 3, `tests/test_talent_more_and_bench_insights.py` 5;
+`test_talent_pool_phase2_3` re-pinned for the new sourcing event; suite 2,504 pass / 3 skipped):** user ask — build every
+suggestion, plus "if RMG wants to take a bench employee's AI interview based on his training plan they can take it from
+there only". **0160**: `training_plans` (employee_id | candidate_id, skills JSON [{name, current, target}], target date,
+status Active · Interview_due · Passed · Not_yet · Closed, trainer, source readiness · bench · skill_gap · manual,
+baseline score + label, outcome), `training_interviews` (plan, kind practice | re_interview, invite token, template,
+skills, email, status Scheduled · Completed · Not_attempted · Cancelled, scores), `employee_tasks.training_plan_id` /
+`skill`, `candidates.details_confirmed_at` / `_by`, `candidate_merges` (audit). Tables in `DATASETS` (candidates /
+employees). **(1) `services/training_plans.py`** — PURE `clean_skills`, `passed` (overall ≥ `PASS_SCORE` 70 and
+communication ≥ `COMM_OK` 60 when scored), `uplift`, `rate`, `suggest_template`; `create_plan` (one open plan per person —
+409 naming it; an employee's candidate record found via `candidate_profile_id` or email; baseline = best finished,
+not-voided AI L1 score; one My Workspace task per skill, priority High, due the target date — `add_training_tasks`);
+`schedule_interview` — ⚠️ no candidacy: `create_interview_schedule(owner "karnex-crm")` with
+`ai_interview_bridge.template_cfg(job_id, skills)` (**the bridge's template-settings block, extracted so AI L1 and
+training share it**), the plan's skills as `final_skills`, invite mailed with `build_ai_interview_invite` + event
+`training.interview_invite` (deduped per interview); one scheduled re-interview at a time; a re-interview moves the plan
+to Interview_due. **Results are read lazily** on every plan read (`sync_interviews`: `interview_ids_by_invite` →
+`interview_record_scores` → `summarize_interview_record`; no hook in the report path): a re-interview decides Passed /
+Not_yet (practice never decides), the trainer is told (event `training.result`). `cancel_interview` deletes the legacy
+schedule. `close_plan` (passed · not_yet · closed, reason ≥ 5 except passed), `reopen_plan`, `analytics` (success rate per
+skill / trainer, average uplift), `positions_for` (open positions their skills fit, skipping opportunities already applied
+to), `plans_by_candidate` / `plans_by_employee` (list chips), `templates()` (active, archived left out). Routes
+`/api/training/meta · analytics · plans · plans/{id} (GET/PUT) · /tasks · /interviews · /interviews/{iv} (DELETE) · /close
+· /reopen` behind `screener_or(gated_read/write("bench","RMG"))`. **Readiness closes the loop**:
+`candidate_readiness._attach_training` puts `training` on every row and a Passed plan reads **Ready**. Bench rows +
+person carry `training`; `task_out` carries `training_plan_id` / `skill`. **(2) `services/position_match.py`** —
+`open_positions` (latest requirement of New / Active deals in `SOURCING_STATUSES` with an open head, skills mandatory
+first; three queries) + PURE `match` (mandatory skills weigh double, synonym-aware via `talent_pool.skill_matches`, exp
+band) + `best_positions` (score ≥ `FIT_MIN` 40, top 3). **(3) `services/talent_more.py`** — `ready_to_place` (readiness
+Ready, in the pool, nothing live, + fitting positions), `reengage` (event **`candidate.reengagement`, added to
+`talent_retention.SOURCING_EVENTS`** so opted-out candidates are refused; one mail per candidate per position or per ISO
+week; never names a customer; careers link; outreach note), `freshness` / `_stale` (CV older than `CV_STALE_DAYS` 180 —
+latest `resumes` / `candidate_resumes` upload — or facts not confirmed for `FACTS_STALE_DAYS` 90) + `confirm_details`
+(stamps `details_confirmed_at`, CTC typed in lakhs, call note) + weekly `run_freshness_digest` (job
+`talent_pool_freshness`, event `talent_pool.freshness`), `duplicates` (same last-10-digit phone = strong; same name + city
+= possible) and ⚠️ **`merge`** — every FK to `candidates.id` is DISCOVERED from `Base.metadata` (a new table is covered),
+unique-constraint clashes on the dropped side are deleted first, then rows re-pointed; blanks filled; dropped record
+deleted; `candidate_merges` + outreach note; refused (409) when both applied to the same opportunity. Routes on
+`/api/talent-pool`: `GET /ready`, `POST /reengage`, `GET /freshness`, `POST /candidates/{id}/confirm-details`,
+`GET /duplicates`, `POST /duplicates/merge` (writes: `POOL_WORK` = TA · RMG · Sales Head · screener). `SUB_TABS
+["talent-pool"]` += ready · fresh · dupes. **(4) `services/bench_insights.py`** — `insights` (bench cost a day = Σ CTC ÷ 365
+of the bench pool, a month, current spells so far, no-CTC count; 30+ days; roll-offs within N days matched to positions;
+skill gap = open heads − bench holders), weekly `run_bench_escalation` (job `bench_escalation`, RMG + screeners, event
+`bench.escalation`), `share_resume` (signed token `{eid}.{exp}.{hmac}` with AUTH_SECRET, 14 days; bell + email to the
+picked Sales people or every Sales / Sales Manager / Sales Head; event `bench.resume_shared`). Routes
+`GET /api/bench/insights?rolloff_days=`, `GET /api/bench/sales-people`, `POST /api/bench/{id}/share-resume` (declared
+before `/{employee_id}`) and the PUBLIC `GET /api/public/resume/{token}.docx|.pdf` (`routers/crm/public_resume.py`).
+All five new events are in `email_flows.EVENTS`; the two jobs default on (`scheduler.talent_pool_freshness`,
+`scheduler.bench_escalation`). Deploy: `python -m alembic upgrade head` (0160), restart, rebuild F-V2.
+
+**25 Nov 2026 (last) — every sidebar page in Access Control; new sub-tabs, migration 0161, head is now 0161
+(`tests/test_page_tabs.py` 3; `test_access_template_authority`, `test_screening_desk`, `test_careers_applications`
+re-pinned):** user report — "in Admin ▸ Access Control some newly added tabs are missing; same for sub-tabs".
+(1) `access_registry.TABS` += **`screening-desk`** (RMG Desk) · **`careers-applications`** · **`e-invoices`** ("needs
+Invoices: View") · **`received-amounts`** · **`received-tds`** · **`expenses`** — sidebar pages that used to follow a role
+or an approval only. (2) **`crm_deps.page_granted(db, user, pages, mode)`** (configured roles only; Admin/CEO True;
+unrestricted False; never raises) + **`page_or(pages, gate, mode)`** — the route's own gate first, on a 403 the page grant
+admits. Wired: `screening_desk.desk_read` (queue · score · tasks · handed-over; results-reviewed keeps the approval),
+`public_careers.APPLICATIONS_READ`, `customer_receipts.RC_READ / RC_WRITE` (`RECEIPT_PAGES`, edit for writes — also used by
+Received TDS and Map money), `expenses.EXP_READ / EXP_WRITE`; `invoice_customer_approval.may_view_einvoice(user, db=None)`
+also passes the `e-invoices` grant (list `einvoice=true`, `see_irn`, the e-invoice PDF / Word). (3) `SUB_TABS` += `dashboard`
+(finance · customer · sales · people · billing · approvals — a tick only HIDES; the server keeps the CEO tabs Admin/CEO),
+`bench` (bench · deployed · groups · insights · training), `my-workspace` (today · tasks · resume · history),
+`customers.tds-receipts`, `candidates.readiness`. (4) **0161** writes each page into every CONFIGURED role that saw it
+(PURE frozen `pages_for(name, tabs, actions, builtin)`): RMG (Approvals list empty or holding `profile.rmg_screening`) /
+a custom role holding it (or a never-configured GM) → screening-desk; those + roles granting `requirements` →
+careers-applications; Finance / Sales-named roles granting `invoices` → e-invoices; the Finance role → received-amounts ·
+received-tds · expenses. NULL roles keep the product rules; never lowers; downgrade no-op. `role_template_defaults`
+suggests the same. Deploy: `python -m alembic upgrade head` (0161), restart, rebuild F-V2.
+
+
+**25 Nov 2026 (very last) — no server change:** the Users tab now assigns SEVERAL custom roles at once (Employee +
+Interviewer) through the existing `POST /api/users/{id}/roles {roles, custom_roles}`; `users_admin.set_access_source`
+(`/access-source`, one custom role) is kept for older dashboards but no longer called. See F-V2 `CLAUDE.md`.
+
+**26 Nov 2026 — the employee portal in My Workspace (`tests/test_employee_portal.py` 4, `test_page_tabs` re-pinned; no
+migration):** user ask — an Employee dashboard with nothing about billing, every AI interview report in their own
+login, every open position with just its name and JD and an Apply button, the resume they write themselves, and
+whatever else helps. **`services/employee_portal.py`**: `open_roles(db, emp, resume_data)` — the careers listing's live
+rows (`careers._live_rows(include_hidden=True)`: latest requirement in sourcing on an approved New / Active deal) reduced
+to `{id, title, jd (customer → "our client"), skills, posted, fit, applied}` — no customer, location, budget, band or
+headcount; `fit` = `position_match.match` over `person_skills` (Employees skills + every item of their Karnex resume's
+skill groups), PURE `fit_band` good ≥ 60 · some ≥ 35 · low · unknown; best fit first, applied last. `apply(db, emp, user,
+requirement_id, note)` — 409 when the position is no longer live or their candidate record already has a candidacy on
+the deal; renders the Karnex resume to PDF (`employee_resume.render_pdf`) into `crm_uploads/employee_applications/`, adds
+a Resume row (`source_portal` "Internal — Employee", details `source_channel` "My Workspace", employee id / code, note,
+`resume_version` "Karnex resume"; `candidate_id` = the employee's candidate record when one exists —
+`training_plans._candidate_for_employee`), lands it through `careers.land_candidacy(..., via="employee")` (Sourcing,
+owner = the position's first TA, `CANDIDATE_INTERESTED` tagged `[employee]` — `careers.VIA_TAG` / new `VIA_WHERE`,
+`opening_interest._split_via` knows the tag), sets `candidate_type = "Internal"`, logs on the requirement, commits, then
+`careers.notify_tas(via="employee")` (event **`employee.internal_application`**, in `email_flows.EVENTS`, default TA).
+`applications(db, emp)` — their candidacies with the title (latest requirement) and PURE `_status_words` (In progress ·
+<phase> / On hold / Joined / Withdrawn / Not taken forward — never the customer or a decision note).
+`interviews(db, emp)` — AI L1 links of their candidate record + training interviews of their plans (synced like the
+training page), with overall / technical / communication from `interview_record_scores`; `interview_report(db, emp, kind,
+id)` (404 unless it is theirs) → PURE `learning_report(record)`: scores, summary, strengths, improvements, skill check
+(`SKILL_WORDS`), every question with answer / band / got right / missed / expected — the hiring recommendation, fitment
+and model names are left out on purpose. `training(db, emp)` — their plans without internal ids or invite tokens.
+`overview(...)` — the Home figures. Routes (`routers/crm/my_workspace.py`, same `my-workspace` gates, the caller's own
+record only): `GET /home` · `GET /opportunities` · `POST /opportunities/{requirement_id}/apply {note?}` · `GET
+/applications` · `GET /interviews` · `GET /interviews/{kind}/{item_id}` · `GET /training`. `_private` now also drops
+`group` / `suggested_group` / `has_login`. `SUB_TABS["my-workspace"]` += home · opportunities · applications · interviews ·
+training. Also (screenshot): the unstyled "Stay in the interview / Answering / Good to know" block under the landing page
+is the stray v3 rules markup removed from `frontend/index.html` on 25 Nov (it is only in the committed copy) — deploy the
+F-V2 working tree and hard-refresh. Deploy: restart.
+
+**26 Nov 2026 (latest) — failed sign-ins answer a real HTTP status; A10 closed (`tests/test_auth_failure_status.py` 5;
+no migration):** `/auth/login` and `/auth/register` answered 200 with `{"error"}` on every failure. Now
+`main._auth_failure(message, status, code)` is the one failure shape (`{error, code}`, the message text unchanged) with
+PURE `_login_failure_status` — "required" → **400** `missing_credentials`, deactivated / inactive / disabled → **403**
+`account_inactive`, anything else (wrong password AND unknown user, deliberately the same) → **401**
+`invalid_credentials` — and `_register_failure_status` — "already exists" / "duplicate" → **409** `already_exists`, else
+**400** `invalid_registration`. HR self-registration disabled stays 403; rate limits stay 429; success unchanged.
+`scripts/smoke_test.py` already accepted 400 / 409. ⚠️ F-V2 `core.js::apiFetch` used to clear the session and reload the
+page on ANY 401 — a wrong password from a browser holding an old token would have wiped the error message; a 401 from
+`/auth/login` / `/auth/register` is now exempt (`app.js?v=61`). Deploy: restart; deploy F-V2 `frontend`.

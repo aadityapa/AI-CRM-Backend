@@ -2,7 +2,7 @@
 
 Reported: TA uploads a candidate (single upload or bulk ZIP), the name comes out
 wrong, TA fixes it with Edit applicant — and the Candidates master keeps the old
-name, so the profile, the Screening Desk, Talent Pool and every other position
+name, so the profile, the RMG Desk, Talent Pool and every other position
 the candidate is in still show it.
 
 The rule now:

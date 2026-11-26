@@ -23,6 +23,10 @@ mimetypes.add_type("application/msword", ".doc")
 @router.get("/{rel_path:path}")
 def get_crm_file(rel_path: str, preview: str | None = None,
                  user: CurrentUser = Depends(any_crm_role)):
+    # Joining documents (Aadhaar, PAN, salary slips) are served ONLY through
+    # the HR-gated /api/joining-document-files route (26 Nov 2026).
+    if rel_path.replace("\\", "/").lstrip("/").lower().startswith("joining_documents"):
+        raise HTTPException(status_code=404, detail="File not found")
     path = resolve_crm_file(rel_path)
     if path is None:
         raise HTTPException(status_code=404, detail="File not found")

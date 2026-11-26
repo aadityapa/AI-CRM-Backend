@@ -131,6 +131,10 @@ def undo_invoice_admin(db: Session, invoice: Invoice) -> dict:
                 amt = Decimal(str(p.amount or 0))
                 r.unallocated_amount = (Decimal(str(r.unallocated_amount or 0)) + amt).quantize(two)
                 summary["back_on_account"] += float(amt)
+    # The same for TDS mapped from a Received TDS entry (26 Nov 2026).
+    if tds is not None:
+        from services.tds import return_to_tds_receipts
+        summary["tds_back_to_received_tds"] = float(return_to_tds_receipts(db, tds.payments))
     if tds is not None and getattr(tds, "receipt_id", None):
         r = db.get(CustomerReceipt, tds.receipt_id)
         if r is not None:

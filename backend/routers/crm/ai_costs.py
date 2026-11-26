@@ -28,6 +28,22 @@ logger = logging.getLogger("karnex.ai_costs")
 
 _ADMIN_ONLY = role_required()   # Admin / CEO — deliberately not template-widenable
 
+STORE_UNREACHABLE = (
+    "AI costs cannot be shown right now: the server could not sign in to the database "
+    "that keeps the AI-call log. Please try again in a minute. If it keeps happening, "
+    "the database password in the server settings has changed — update it and restart the backend."
+)
+
+
+def is_connection_failure(exc: Exception) -> bool:
+    """True for "could not connect / sign in" — not for a bad query. PURE."""
+    text = str(exc).lower()
+    name = type(exc).__name__
+    return name == "OperationalError" and any(
+        w in text for w in ("connection to server", "password authentication failed",
+                            "could not connect", "no pg_hba", "timeout expired", "unable to open database")
+    )
+
 
 def _validated(granularity: str, sort: str) -> None:
     if granularity not in GRANULARITIES:
@@ -46,6 +62,9 @@ def _report_or_reason(*, db: Session, **kwargs) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.exception("ai cost report failed")
+        if is_connection_failure(exc):
+            # 25 Nov 2026: never print the database host / user on the page.
+            raise HTTPException(status_code=503, detail=STORE_UNREACHABLE)
         raise HTTPException(
             status_code=500,
             detail=f"Could not build the AI cost report ({type(exc).__name__}: {str(exc)[:300]})",

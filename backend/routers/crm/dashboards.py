@@ -406,8 +406,11 @@ def hiring_control_tower(
     targets · hiring-stage delays. `month` is the ANCHOR at every zoom, exactly
     like the Revenue report; the default zoom is the quarter because targets
     are set per quarter."""
+    from services.employee_scope import refuse_employee_only
     from services.hiring_dashboard import hiring_dashboard
 
+    # 25 Nov 2026: an employee's Dashboard is about them, not company hiring.
+    refuse_employee_only(user)
     try:
         return envelope(hiring_dashboard(db, month, period_raw=period or "quarter"))
     except ValueError as exc:

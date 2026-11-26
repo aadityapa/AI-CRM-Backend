@@ -210,8 +210,7 @@ def _apply(db: Session, inv: Invoice, changes: dict) -> None:
     if "invoice_number" in changes:
         new_no = changes["invoice_number"]["to"]
         if new_no != inv.invoice_number:
-            ensure_unique_invoice_number(db, new_no)
-            inv.invoice_number = new_no
+            inv.invoice_number = ensure_unique_invoice_number(db, new_no, exclude_id=inv.id)
     if "invoice_date" in changes:
         inv.invoice_date = date.fromisoformat(changes["invoice_date"]["to"])
     if "due_date" in changes:
@@ -220,6 +219,10 @@ def _apply(db: Session, inv: Invoice, changes: dict) -> None:
     if "buyer_state_code" in changes:
         inv.buyer_state_code = changes["buyer_state_code"]["to"]
 
+    if changes.get("lines") or "buyer_state_code" in changes:
+        # Amounts typed by Admin / CEO (0159) give way to a change of the lines /
+        # GST state: the invoice is recomputed from its lines again.
+        inv.amount_override = None
     by_id = {l.id: l for l in inv.lines}
     for lc in changes.get("lines", []):
         line = by_id.get(lc["id"])
@@ -372,7 +375,8 @@ def request_revision(invoice_id: int, body: RevisionRequestIn, db: Session = Dep
     if not changes:
         raise HTTPException(status_code=400, detail="Nothing changed — edit at least one field")
     if "invoice_number" in changes:
-        ensure_unique_invoice_number(db, changes["invoice_number"]["to"])
+        changes["invoice_number"]["to"] = ensure_unique_invoice_number(
+            db, changes["invoice_number"]["to"], exclude_id=inv.id)
 
     rev = InvoiceRevision(
         invoice_id=inv.id, status="Pending", reason=reason, changes=changes,

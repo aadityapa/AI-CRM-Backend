@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, PageParams, any_crm_role, gated_create, get_crm_db, page_params, role_required, gated_write, gated_write_action, screener_or
+from crm_deps import CurrentUser, PageParams, staff_crm_role, gated_create, get_crm_db, page_params, role_required, gated_write, gated_write_action, screener_or
 from routers.crm.candidates import _reject_impossible_ctc
 from models import (
     AiInterviewLink, Candidate, CandidateProfile, CandidateProfileActivityLog, Customer,
@@ -57,7 +57,9 @@ router = APIRouter(prefix="/api/candidate-profiles", tags=["CRM: Candidate Profi
 logger = logging.getLogger("karnex.crm.candidate_profiles")
 
 create_roles = gated_write("profiles", "TA", "Sales", "RMG")
-create_profiles_gate = gated_create("profiles", "TA", "Sales", "RMG")
+#: GM (custom role) applies from Suggested Candidates / the Talent Pool through
+#: the screening approval (24 Nov 2026).
+create_profiles_gate = screener_or(gated_create("profiles", "TA", "Sales", "RMG"))
 evaluation_roles = gated_write("profiles", "RMG", "TA", "Sales")
 #: Roles that may record an offer — on the Offers tab or alongside the status
 #: change that requires one.
@@ -86,7 +88,7 @@ def archive_closed_only(db: Session, user) -> bool:
         return not screens_as_rmg(db, user)
     except Exception:
         return True
-#: Internal candidate → Sales, skipping L1 / L2 (Screening Desk, 25 Sep 2026).
+#: Internal candidate → Sales, skipping L1 / L2 (RMG Desk, 25 Sep 2026).
 fast_track_gate = gated_write_action("profile.fast_track_internal", "profiles")
 #: Interview feedback is recorded by RMG (Admin/CEO are implicit in role_required).
 interview_round_roles = gated_write("profiles", *INTERVIEW_ROUND_WRITE_ROLES)
@@ -363,7 +365,7 @@ def list_profiles(pp: PageParams = Depends(page_params),
                   #: from the list (8 Oct 2026, user ask), exactly like the profile page.
                   with_actions: bool = False,
                   db: Session = Depends(get_crm_db),
-                  user: CurrentUser = Depends(any_crm_role)):
+                  user: CurrentUser = Depends(staff_crm_role)):
     stmt = select(CandidateProfile)
     joined_candidate = False
     if pp.search:
@@ -517,7 +519,7 @@ def list_profiles(pp: PageParams = Depends(page_params),
 # or FastAPI binds profile_id="ta-owners"/"export"/"status-options" and 404s them.
 
 @router.get("/status-options")
-def candidate_status_options(user: CurrentUser = Depends(any_crm_role)):
+def candidate_status_options(user: CurrentUser = Depends(staff_crm_role)):
     """The candidate-status catalogue (groups + statuses in flow order) — the
     ONE vocabulary behind every Status column, badge, filter and export."""
     return envelope(candidate_status_catalogue())
@@ -525,7 +527,7 @@ def candidate_status_options(user: CurrentUser = Depends(any_crm_role)):
 
 @router.get("/customers")
 def profile_customer_options(db: Session = Depends(get_crm_db),
-                             user: CurrentUser = Depends(any_crm_role)):
+                             user: CurrentUser = Depends(staff_crm_role)):
     """Customers that have at least one profile — the directory's Customer filter."""
     rows = db.execute(
         select(Customer.id, Customer.name)
@@ -540,7 +542,7 @@ def profile_customer_options(db: Session = Depends(get_crm_db),
 
 @router.get("/ta-owners")
 def ta_owner_options(db: Session = Depends(get_crm_db),
-                     user: CurrentUser = Depends(any_crm_role)):
+                     user: CurrentUser = Depends(staff_crm_role)):
     """Distinct TA owners for the profiles-list filter dropdown (Aug 2026).
 
     Sourced from the profiles themselves rather than /api/users (admin-only),
@@ -600,7 +602,7 @@ def export_profiles(format: str = "csv",
                     applied_to: date | None = None,
                     submitted_by: str | None = None,
                     db: Session = Depends(get_crm_db),
-                    user: CurrentUser = Depends(any_crm_role)):
+                    user: CurrentUser = Depends(staff_crm_role)):
     """Export the (filtered) profiles list — CSV/TSV/JSON/XML/HTML/XLSX/PDF.
 
     Mirrors list_profiles' filters; capped at 5000 rows so an unfiltered export
@@ -893,7 +895,7 @@ def create_profile_core(db: Session, payload: ProfileCreate, user: CurrentUser,
 @router.get("/{profile_id}")
 def get_profile(profile_id: int,
                 db: Session = Depends(get_crm_db),
-                user: CurrentUser = Depends(any_crm_role)):
+                user: CurrentUser = Depends(staff_crm_role)):
     profile = _readable_profile(db, profile_id, user)
     # Pre-fill commercials from Candidate (TA) + opportunity CTC slab (Sales) when
     # still empty, so RMG sees them without re-keying. Only touches NULL fields.
@@ -2147,7 +2149,7 @@ def delete_profile(profile_id: int,
 @router.post("/{profile_id}/status-transition")
 def status_transition(profile_id: int, payload: ProfileStatusTransitionIn,
                       db: Session = Depends(get_crm_db),
-                      user: CurrentUser = Depends(any_crm_role)):
+                      user: CurrentUser = Depends(staff_crm_role)):
     profile = get_profile_or_404(db, profile_id)
 
     # Moving to Customer Approved requires an offer, so the offer can be
@@ -2307,7 +2309,7 @@ def _require_offer_authority(user: CurrentUser) -> None:
 @router.get("/{profile_id}/activity-log")
 def activity_log(profile_id: int,
                  db: Session = Depends(get_crm_db),
-                 user: CurrentUser = Depends(any_crm_role)):
+                 user: CurrentUser = Depends(staff_crm_role)):
     _readable_profile(db, profile_id, user)
     rows = db.execute(
         sa.text(
@@ -3027,7 +3029,7 @@ def download_offer_letter(profile_id: int, offer_id: int, fmt: str,
 @router.get("/{profile_id}/offer-history")
 def offer_history(profile_id: int,
                   db: Session = Depends(get_crm_db),
-                  user: CurrentUser = Depends(any_crm_role)):
+                  user: CurrentUser = Depends(staff_crm_role)):
     profile = _readable_profile(db, profile_id, user)
     return envelope(data=[offer_to_dict(o) for o in profile.offers])
 
@@ -3073,7 +3075,7 @@ class InterviewRoundUpdate(BaseModel):
 @router.get("/{profile_id}/interview-rounds/options")
 def interview_round_options(profile_id: int,
                             db: Session = Depends(get_crm_db),
-                            user: CurrentUser = Depends(any_crm_role)):
+                            user: CurrentUser = Depends(staff_crm_role)):
     """Dropdown values + the active employee list for the feedback form.
 
     Served from the router rather than the Employees tab so the picker does not
@@ -3092,7 +3094,7 @@ def interview_round_options(profile_id: int,
 @router.get("/{profile_id}/interview-rounds")
 def list_interview_rounds(profile_id: int,
                           db: Session = Depends(get_crm_db),
-                          user: CurrentUser = Depends(any_crm_role)):
+                          user: CurrentUser = Depends(staff_crm_role)):
     profile = _readable_profile(db, profile_id, user)
     return envelope(data=interview_events_for_profile(db, profile.id))
 

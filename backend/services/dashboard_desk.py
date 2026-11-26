@@ -176,7 +176,7 @@ def today_tiles(db: Session, user) -> dict:
         add(_tile("ta_joined_month", "Joined this month", joined, "your candidates who joined",
                   "ok", "profiles"))
 
-    # ---- RMG: review + screening desk ----------------------------------------
+    # ---- RMG: review + RMG desk ----------------------------------------
     if "RMG" in roles and allowed("requirements", "RMG"):
         review_q = select(Requirement.id).where(
             Requirement.status == RequirementStatus.PENDING_ENGINEERING_REVIEW)

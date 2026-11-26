@@ -96,11 +96,11 @@ ACTIONS: dict[str, Action] = {
         "Approving moves the sourcing target TA works against.",
         ("RMG",), APPROVAL, "Sales & hiring"),
     # GM joins RMG on the screening decision (25 Sep 2026, user request): both
-    # work the Screening Desk. A template / custom role with its own Approvals
+    # work the RMG Desk. A template / custom role with its own Approvals
     # list still decides alone — 0111 ticks these for roles tagged RMG / GM.
     "profile.rmg_screening": Action(
         "RMG screening decision",
-        "Shortlist or reject a candidate at the RMG screening gate (Screening Desk).",
+        "Shortlist or reject a candidate at the RMG screening gate (RMG Desk).",
         ("RMG", "GM"), APPROVAL, "Sales & hiring"),
     "profile.fast_track_internal": Action(
         "Send an internal candidate straight to Sales",
@@ -344,7 +344,7 @@ SCREENING_ACTION = "profile.rmg_screening"
 def screens_as_rmg(db, user) -> bool:
     """Does this user work the technical interview ladder the way RMG does?
 
-    (28 Sep 2026, the Screening Desk for GM.) GM is a CUSTOM role — its login
+    (28 Sep 2026, the RMG Desk for GM.) GM is a CUSTOM role — its login
     carries `roles == {"GM"}` — so every `"RMG" in user.roles` check on the
     RMG_Review stage (Submit to Sales / Reject), the L1–L4 rounds and the L2
     request said no, while the desk's own gate (`profile.rmg_screening`, an

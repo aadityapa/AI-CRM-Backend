@@ -79,6 +79,7 @@ def test_the_tab_lists_every_door_with_where_and_which_position(db, sent):
 def test_the_route_is_for_ta_rmg_and_gm(db):
     import inspect
     src = inspect.getsource(pc)
-    assert 'APPLICATIONS_READ = screener_or(gated_read("requirements", "TA", "RMG"))' in src
+    assert ('APPLICATIONS_READ = page_or("careers-applications", '
+            'screener_or(gated_read("requirements", "TA", "RMG")))') in src
     with pytest.raises(HTTPException):
         pc.careers_applications(via="nowhere", db=db, user=None)

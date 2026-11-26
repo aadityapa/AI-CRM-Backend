@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, any_crm_role, get_crm_db, role_required, gated_write
+from crm_deps import CurrentUser, staff_crm_role, get_crm_db, role_required, gated_write
 from models import Opportunity, OpportunityActivityLog, OpportunityAttachment
 from schemas.common import envelope
 from services.crm_common import log_activity, save_upload_hashed
@@ -43,7 +43,7 @@ def _serialize(a: OpportunityAttachment) -> dict:
 def list_attachments(
     opportunity_id: int,
     db: Session = Depends(get_crm_db),
-    user: CurrentUser = Depends(any_crm_role),
+    user: CurrentUser = Depends(staff_crm_role),
 ):
     _opp_or_404(db, opportunity_id)
     rows = db.execute(

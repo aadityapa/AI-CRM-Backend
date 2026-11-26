@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import literal, or_, select, text as sa_text, union_all
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, PageParams, any_crm_role, get_crm_db, page_params
+from crm_deps import CurrentUser, PageParams, staff_crm_role, get_crm_db, page_params
 from models import (
     Candidate, CandidateProfile, CandidateProfileActivityLog, Opportunity,
     OpportunityActivityLog, POActivityLog, PurchaseOrder, Requirement,
@@ -115,7 +115,7 @@ def global_activity_log(pp: PageParams = Depends(page_params),
                         date_from: date | None = None,
                         date_to: date | None = None,
                         db: Session = Depends(get_crm_db),
-                        current: CurrentUser = Depends(any_crm_role)):
+                        current: CurrentUser = Depends(staff_crm_role)):
     keys = [k.strip() for k in (entity or "").split(",") if k.strip()]
     unknown = [k for k in keys if k not in _SOURCES]
     if unknown:

@@ -95,8 +95,11 @@ AVAILABILITY_FILTERS = {
     "in_process": {IN_PROCESS},
     "internal": {BENCH, DEPLOYED},
 }
-NOTICE_FILTERS = ("15", "30", "60", "90", "unknown")
-SORTS = ("match", "recent", "experience")
+NOTICE_FILTERS = ("15", "30", "60", "90", "serving", "unknown")
+SORTS = ("match", "recent", "newest", "experience")
+
+#: "Added in the last N days" — the Naukri-style freshness filter (24 Nov 2026).
+ADDED_DAYS = (7, 15, 30, 60, 90, 180)
 
 # Stages that are not a live candidacy: settled one way or the other.
 _JOINED = "Joined"
@@ -909,6 +912,11 @@ class PoolFilters:
     location: str | None = None
     notice: str | None = None                            # NOTICE_FILTERS
     ctc_max_lakh: float | None = None                    # expected CTC up to
+    ctc_min_lakh: float | None = None                    # expected CTC from
+    cur_ctc_min_lakh: float | None = None                # current CTC from
+    cur_ctc_max_lakh: float | None = None                # current CTC up to
+    added_days: int | None = None                        # added to the tool in the last N days
+    has_phone: bool = False                              # only people we can call
     availability: str = "any"                            # AVAILABILITY_FILTERS
     untouched_days: int | None = None                    # no activity for N days
     proven_only: bool = False                            # every must-have proven in interview
@@ -920,6 +928,7 @@ class PoolFilters:
 
 #: The query parameters a search (and a saved search) is made of.
 FILTER_PARAMS = ("skills", "nice", "q", "exp_min", "exp_max", "location", "notice", "ctc_max",
+                 "ctc_min", "cur_ctc_min", "cur_ctc_max", "added_days", "has_phone",
                  "availability", "untouched_days", "proven_only", "include_employees", "sort")
 
 
@@ -952,11 +961,15 @@ def filters_from_params(params: dict, *, page: int = 1, limit: int = 24) -> Pool
     nice_list = [s for s in parse_skill_list(",".join(nice) if isinstance(nice, (list, tuple)) else nice)
                  if skill_key(s) not in must_keys]
     untouched = _num(p.get("untouched_days"))
+    added = _num(p.get("added_days"))
     return PoolFilters(
         skills=must, nice=nice_list, q=(str(p.get("q") or "")).strip() or None,
         exp_min=_num(p.get("exp_min")), exp_max=_num(p.get("exp_max")),
         location=(str(p.get("location") or "")).strip() or None,
         notice=(str(p.get("notice") or "")).strip() or None, ctc_max_lakh=_num(p.get("ctc_max")),
+        ctc_min_lakh=_num(p.get("ctc_min")), cur_ctc_min_lakh=_num(p.get("cur_ctc_min")),
+        cur_ctc_max_lakh=_num(p.get("cur_ctc_max")),
+        added_days=int(added) if added is not None else None, has_phone=_flag(p.get("has_phone"), False),
         availability=(str(p.get("availability") or "any")).strip() or "any",
         untouched_days=int(untouched) if untouched is not None else None,
         proven_only=_flag(p.get("proven_only"), False),
@@ -973,9 +986,13 @@ def filters_to_params(f: PoolFilters) -> dict:
     if f.nice:
         out["nice"] = list(f.nice)
     for key, val in (("q", f.q), ("exp_min", f.exp_min), ("exp_max", f.exp_max), ("location", f.location),
-                     ("notice", f.notice), ("ctc_max", f.ctc_max_lakh), ("untouched_days", f.untouched_days)):
+                     ("notice", f.notice), ("ctc_max", f.ctc_max_lakh), ("ctc_min", f.ctc_min_lakh),
+                     ("cur_ctc_min", f.cur_ctc_min_lakh), ("cur_ctc_max", f.cur_ctc_max_lakh),
+                     ("added_days", f.added_days), ("untouched_days", f.untouched_days)):
         if val not in (None, ""):
             out[key] = val
+    if f.has_phone:
+        out["has_phone"] = True
     if f.availability != "any":
         out["availability"] = f.availability
     if f.proven_only:
@@ -1004,8 +1021,16 @@ def describe_filters(f: PoolFilters) -> str:
         parts.append(f.location)
     if f.notice:
         parts.append("notice ≤ " + f.notice + " d" if f.notice != "unknown" else "notice unknown")
-    if f.ctc_max_lakh:
-        parts.append(f"CTC ≤ ₹{f.ctc_max_lakh:g} L")
+    if f.ctc_min_lakh or f.ctc_max_lakh:
+        lo = f"₹{f.ctc_min_lakh:g}" if f.ctc_min_lakh else "any"
+        hi = f"₹{f.ctc_max_lakh:g} L" if f.ctc_max_lakh else "any"
+        parts.append(f"expected {lo}–{hi}")
+    if f.cur_ctc_min_lakh or f.cur_ctc_max_lakh:
+        lo = f"₹{f.cur_ctc_min_lakh:g}" if f.cur_ctc_min_lakh else "any"
+        hi = f"₹{f.cur_ctc_max_lakh:g} L" if f.cur_ctc_max_lakh else "any"
+        parts.append(f"current {lo}–{hi}")
+    if f.added_days:
+        parts.append(f"added in {f.added_days} days")
     if f.availability != "any":
         parts.append(AVAILABILITY_LABELS.get(f.availability, f.availability))
     if f.proven_only:
@@ -1025,8 +1050,15 @@ def validate_filters(f: PoolFilters) -> str | None:
         return "Minimum experience is above the maximum"
     if f.untouched_days is not None and not (1 <= f.untouched_days <= 3650):
         return "Untouched days must be between 1 and 3650"
-    if f.ctc_max_lakh is not None and f.ctc_max_lakh <= 0:
-        return "Expected CTC limit must be above zero"
+    for v in (f.ctc_max_lakh, f.ctc_min_lakh, f.cur_ctc_min_lakh, f.cur_ctc_max_lakh):
+        if v is not None and v <= 0:
+            return "A CTC filter must be above zero (in lakhs)"
+    if f.ctc_min_lakh and f.ctc_max_lakh and f.ctc_min_lakh > f.ctc_max_lakh:
+        return "Expected CTC 'from' is above 'up to'"
+    if f.cur_ctc_min_lakh and f.cur_ctc_max_lakh and f.cur_ctc_min_lakh > f.cur_ctc_max_lakh:
+        return "Current CTC 'from' is above 'up to'"
+    if f.added_days is not None and not (1 <= f.added_days <= 3650):
+        return "Added within must be between 1 and 3650 days"
     return None
 
 
@@ -1057,6 +1089,20 @@ def _base_candidates(db: Session, f: PoolFilters, restrict: set[int] | None):
     if f.ctc_max_lakh is not None:
         stmt = stmt.where(Candidate.expected_ctc.is_not(None),
                           Candidate.expected_ctc <= Decimal(str(f.ctc_max_lakh)) * LAKH)
+    if f.ctc_min_lakh is not None:
+        stmt = stmt.where(Candidate.expected_ctc.is_not(None),
+                          Candidate.expected_ctc >= Decimal(str(f.ctc_min_lakh)) * LAKH)
+    if f.cur_ctc_min_lakh is not None:
+        stmt = stmt.where(Candidate.current_ctc.is_not(None),
+                          Candidate.current_ctc >= Decimal(str(f.cur_ctc_min_lakh)) * LAKH)
+    if f.cur_ctc_max_lakh is not None:
+        stmt = stmt.where(Candidate.current_ctc.is_not(None),
+                          Candidate.current_ctc <= Decimal(str(f.cur_ctc_max_lakh)) * LAKH)
+    if f.added_days:
+        since = datetime.now(timezone.utc) - timedelta(days=int(f.added_days))
+        stmt = stmt.where(Candidate.created_at >= since)
+    if f.has_phone:
+        stmt = stmt.where(Candidate.phone.is_not(None), func.length(func.trim(Candidate.phone)) >= 6)
     stmt = stmt.order_by(func.coalesce(Candidate.updated_at, Candidate.created_at).desc().nulls_last(),
                          Candidate.id.desc()).limit(SCAN_CAP + 1)
     return db.execute(stmt).all()
@@ -1210,13 +1256,15 @@ def collect_entries(db: Session, f: PoolFilters, *, today: date | None = None):
             "score": match_score(len(must), len(nice), nice_hit), "proven": proven,
             "nice_hit": nice_hit, "last_touch": last,
             "experience": float(r.experience_years) if r.experience_years is not None else None,
-            "recency": r.updated_at or r.created_at,
+            "recency": r.updated_at or r.created_at, "added": r.created_at,
         })
 
     # 4. bench employees with no candidate record
     if f.include_employees and (keep_avail is None or BENCH in keep_avail) and not f.ctc_max_lakh \
-            and not f.notice and not f.untouched_days:
+            and not f.notice and not f.untouched_days and not f.added_days and not f.ctc_min_lakh \
+            and not f.cur_ctc_min_lakh and not f.cur_ctc_max_lakh and not f.has_phone:
         matched_employee_ids |= _employees_with_candidate(db, employees)
+        matched_employee_ids |= out_of_pool_employee_ids(db)
         for emp in employees:
             if emp.id in matched_employee_ids:
                 continue
@@ -1235,7 +1283,13 @@ def collect_entries(db: Session, f: PoolFilters, *, today: date | None = None):
             return datetime(t.year, t.month, t.day).timestamp()
         return 0.0
 
-    if f.sort == "experience":
+    def added_key(e):
+        t = e.get("added")
+        return t.timestamp() if isinstance(t, datetime) else 0.0
+
+    if f.sort == "newest":
+        entries.sort(key=lambda e: (-added_key(e), -recency_key(e)))
+    elif f.sort == "experience":
         entries.sort(key=lambda e: (-(e.get("experience") or -1), -recency_key(e)))
     elif f.sort == "recent" or not (must or nice):
         entries.sort(key=lambda e: -recency_key(e))
@@ -1255,6 +1309,20 @@ def collect_entries(db: Session, f: PoolFilters, *, today: date | None = None):
         "_index": index, "_employees": employees,
     }
     return entries, meta, ctx
+
+
+def out_of_pool_employee_ids(db: Session) -> set[int]:
+    """Employees RMG / GM filed under a Bench & Deployed group that does NOT
+    count as bench (management, internal staff, not deployable — 24 Nov 2026):
+    never offered as bench people here. Never raises."""
+    try:
+        from models import BenchGroup, BenchGroupMember
+        with db.begin_nested():
+            return set(db.execute(select(BenchGroupMember.employee_id)
+                                  .join(BenchGroup, BenchGroup.id == BenchGroupMember.group_id)
+                                  .where(BenchGroup.counts_as_bench.is_(False))).scalars().all())
+    except Exception:  # noqa: BLE001 — a database before 0158
+        return set()
 
 
 def _employees_with_candidate(db: Session, employees: list[Employee]) -> set[int]:
@@ -1400,6 +1468,8 @@ def _details(db: Session, entries: list[dict], *, must: list[str], nice: list[st
                 "live": sum(1 for h in hist if h["outcome"] in ("in_progress", "engaged")),
                 "recent": hist[:3],
             },
+            "added_at": _iso(c.created_at), "added_by": c.created_by_name,
+            "last_working_day": _iso(c.last_working_day), "serving_notice": bool(c.resignation_status),
             "last_note": (notes.get(c.id) or {}).get("latest"),
             "notes_count": (notes.get(c.id) or {}).get("count", 0),
             "last_touch": _iso(e.get("last_touch")),
@@ -1435,6 +1505,20 @@ def _skill_view(skills: list[dict], must: list[str], nice: list[str], synonyms: 
 _CATALOGUE_CACHE: dict[str, tuple[float, list]] = {}
 CV_ONLY_CATEGORY = "Found on CVs"
 CV_ONLY_SKILLS = 60
+
+
+def added_counts(db: Session, *, now: datetime | None = None) -> dict[str, int]:
+    """How many pool candidates were added in each `ADDED_DAYS` window — the
+    counts on the "Added in" chips. ONE query (a SUM(CASE) per window), never raises."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        with db.begin_nested():
+            cols = [func.sum(sa.case((Candidate.created_at >= now - timedelta(days=d), 1), else_=0))
+                    for d in ADDED_DAYS]
+            row = db.execute(select(*cols).where(pool_visible_clause())).one()
+    except Exception:  # noqa: BLE001
+        return {}
+    return {str(d): int(v or 0) for d, v in zip(ADDED_DAYS, row)}
 
 
 def skill_catalogue(db: Session) -> list[dict]:
@@ -1568,7 +1652,7 @@ def position_matches(db: Session, req: Requirement) -> tuple[list[dict], dict]:
 
     asked = must + nice
     if asked:
-        taken = _employees_with_candidate(db, employees)
+        taken = _employees_with_candidate(db, employees) | out_of_pool_employee_ids(db)
         extra = []
         for emp in employees:
             if emp.id in taken or _employee_status(emp, index) != "Bench":

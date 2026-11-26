@@ -27,6 +27,16 @@ services/talent_saved_searches.py (Phase 3) and services/talent_retention.py.
     POST   /api/talent-pool/candidates/{id}/opt-out  {reason}
     POST   /api/talent-pool/candidates/{id}/opt-in   {reason}  (only when the candidate asked)
 
+  Groups + skill tags (24 Nov 2026, services/talent_groups.py)
+    GET    /api/talent-pool/groups                   every shared group (+ members, position)
+    POST   /api/talent-pool/groups                   {name, description?, color?, requirement_id?, skills?, candidate_ids?}
+    GET    /api/talent-pool/groups/{id}              the group page: member cards + fit to its position
+    PUT    /api/talent-pool/groups/{id}
+    DELETE /api/talent-pool/groups/{id}              creator, RMG / GM / Sales Head, Admin
+    POST   /api/talent-pool/groups/{id}/members      {candidate_ids, note?}
+    DELETE /api/talent-pool/groups/{id}/members/{candidate_id}
+    POST   /api/talent-pool/candidates/{id}/skills   {name, category?} — on the record (master created if new)
+
 The literal paths are all declared BEFORE `/positions/{id}` and the bare GET.
 
 Who opens it (user decision, 16 Oct 2026): TA, RMG / GM, Sales Head, Admin /
@@ -47,6 +57,7 @@ from models import Candidate, Requirement
 from schemas.common import envelope
 from services import talent_pool as pool
 from services import talent_retention as retention
+from services import talent_groups as tgroups
 from services import talent_saved_searches as saved
 
 router = APIRouter(prefix="/api/talent-pool", tags=["CRM: Talent Pool"])
@@ -68,6 +79,8 @@ def talent_pool_meta(user: CurrentUser = Depends(POOL_READ), db: Session = Depen
                      for k, v in pool.EVIDENCE_LABELS.items()],
         "notice": list(pool.NOTICE_FILTERS),
         "sorts": list(pool.SORTS),
+        "added_days": list(pool.ADDED_DAYS),
+        "added_counts": pool.added_counts(db),
         "proven_rating": pool.PROVEN_RATING,
         "default_untouched_days": pool.DEFAULT_UNTOUCHED_DAYS,
         "index": {"ready": state.ready, "built_at": state.built_at.isoformat() if state.built_at else None},
@@ -310,6 +323,185 @@ def staff_opt_in(candidate_id: int, body: ReasonIn, user: CurrentUser = Depends(
     return envelope(_status(db, cand), message="Back in the talent pool")
 
 
+# ---------------------------------------------------------------- groups + skill tags
+
+class TalentGroupIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str | None = Field(None, max_length=2000)
+    color: str = "teal"
+    requirement_id: int | None = None
+    skills: list = Field(default_factory=list)
+    candidate_ids: list[int] = Field(default_factory=list)
+
+
+class TalentGroupUpdate(BaseModel):
+    name: str | None = Field(None, max_length=120)
+    description: str | None = Field(None, max_length=2000)
+    color: str | None = None
+    requirement_id: int | None = None
+    skills: list | None = None
+
+
+class MembersIn(BaseModel):
+    candidate_ids: list[int] = Field(default_factory=list)
+    note: str | None = Field(None, max_length=500)
+
+
+class SkillTagIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    category: str | None = Field(None, max_length=120)
+
+
+def _curator(db: Session, user: CurrentUser) -> bool:
+    if user.is_admin or {"RMG", "Sales_Head"} & set(user.roles or ()):
+        return True
+    from services.action_permissions import screens_as_rmg
+    return screens_as_rmg(db, user)
+
+
+@router.get("/groups")
+def list_talent_groups(user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    return envelope(tgroups.list_groups(db), meta={"colors": list(tgroups.COLORS), "positions": pool.pool_positions(db)})
+
+
+@router.post("/groups")
+def create_talent_group(body: TalentGroupIn, user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    g = tgroups.create_group(db, user, name=body.name, description=body.description, color=body.color,
+                             requirement_id=body.requirement_id, skills=body.skills)
+    msg = f"Group “{g.name}” created"
+    if body.candidate_ids:
+        msg = tgroups.add_members(db, g, body.candidate_ids, user)["message"]
+    db.commit()
+    return envelope(tgroups.serialize(g, len(body.candidate_ids)), message=msg)
+
+
+@router.get("/groups/{group_id}")
+def talent_group_detail(group_id: int, user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    data = tgroups.group_detail(db, tgroups.get_group(db, group_id))
+    db.commit()  # the resume library sync behind the fit scores
+    return envelope(data["rows"], meta={k: v for k, v in data.items() if k != "rows"})
+
+
+@router.put("/groups/{group_id}")
+def update_talent_group(group_id: int, body: TalentGroupUpdate, user: CurrentUser = Depends(POOL_READ),
+                        db: Session = Depends(get_crm_db)):
+    g = tgroups.update_group(db, tgroups.get_group(db, group_id), **body.model_dump(exclude_unset=True))
+    db.commit()
+    return envelope(tgroups.serialize(g), message="Group updated")
+
+
+@router.delete("/groups/{group_id}")
+def delete_talent_group(group_id: int, user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    g = tgroups.get_group(db, group_id)
+    if not tgroups.may_delete(g, user, _curator(db, user)):
+        raise HTTPException(status_code=403, detail="Only the person who made this group, RMG / GM or Sales Head can delete it")
+    name = g.name
+    db.delete(g)
+    db.commit()
+    return envelope({"id": group_id}, message=f"Group “{name}” deleted — the candidates stay in the pool")
+
+
+@router.post("/groups/{group_id}/members")
+def add_talent_group_members(group_id: int, body: MembersIn, user: CurrentUser = Depends(POOL_READ),
+                             db: Session = Depends(get_crm_db)):
+    out = tgroups.add_members(db, tgroups.get_group(db, group_id), body.candidate_ids, user, body.note)
+    db.commit()
+    return envelope(out, message=out["message"])
+
+
+@router.delete("/groups/{group_id}/members/{candidate_id}")
+def remove_talent_group_member(group_id: int, candidate_id: int, user: CurrentUser = Depends(POOL_READ),
+                               db: Session = Depends(get_crm_db)):
+    g = tgroups.get_group(db, group_id)
+    if not tgroups.remove_member(db, g, candidate_id):
+        raise HTTPException(status_code=404, detail="Not in this group")
+    db.commit()
+    return envelope({"group_id": group_id, "candidate_id": candidate_id}, message=f"Removed from “{g.name}”")
+
+
+@router.post("/candidates/{candidate_id}/skills")
+def tag_candidate_skill(candidate_id: int, body: SkillTagIn, user: CurrentUser = Depends(POOL_READ),
+                        db: Session = Depends(get_crm_db)):
+    out = tgroups.tag_skill(db, candidate_id, body.name, body.category)
+    db.commit()
+    msg = f"“{out['skill']}” is already on the record" if out["already"] else \
+        f"“{out['skill']}” added to the candidate's skills" + (" (new skill in the master list)" if out["created_master"] else "")
+    return envelope(out, message=msg)
+
+
+# ---------------------------------------------------------------- round 3 (25 Nov 2026, services/talent_more.py)
+
+from services import talent_more as more  # noqa: E402
+
+POOL_WORK = screener_or(gated_write("talent-pool", "TA", "RMG", "Sales_Head"))
+
+
+class ReengageIn(BaseModel):
+    candidate_ids: list[int] = Field(default_factory=list)
+    requirement_id: int | None = None
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class ConfirmIn(BaseModel):
+    notice_period: str | None = Field(default=None, max_length=120)
+    current_ctc: float | None = None
+    expected_ctc: float | None = None
+    city: str | None = Field(default=None, max_length=120)
+    preferred_locations: str | None = Field(default=None, max_length=500)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class MergeIn(BaseModel):
+    keep_id: int
+    drop_id: int
+    reason: str = Field(max_length=500)
+
+
+@router.get("/ready")
+def ready_to_place(search: str = "", user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    out = more.ready_to_place(db, search=search)
+    return envelope(out["rows"], meta=out["meta"])
+
+
+@router.post("/reengage")
+def reengage(body: ReengageIn, request: Request, user: CurrentUser = Depends(POOL_WORK),
+             db: Session = Depends(get_crm_db)):
+    out = more.reengage(db, user, body.candidate_ids, requirement_id=body.requirement_id, note=body.note,
+                        request=request)
+    db.commit()
+    msg = f"{out['sent']} email(s) sent" + (f" · {len(out['skipped'])} skipped" if out["skipped"] else "")
+    return envelope(out, message=msg)
+
+
+@router.get("/freshness")
+def freshness(scope: str = "any", mine: bool = False, search: str = "", page: int = 1, limit: int = 25,
+              user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    out = more.freshness(db, scope=scope, owner_id=user.id if mine else None, search=search, page=page, limit=limit)
+    return envelope(out["rows"], meta=out["meta"])
+
+
+@router.post("/candidates/{candidate_id}/confirm-details")
+def confirm_details(candidate_id: int, body: ConfirmIn, user: CurrentUser = Depends(POOL_WORK),
+                    db: Session = Depends(get_crm_db)):
+    more.confirm_details(db, candidate_id, user, **body.model_dump())
+    db.commit()
+    return envelope({"candidate_id": candidate_id}, message="Details confirmed — the record is up to date")
+
+
+@router.get("/duplicates")
+def duplicates(user: CurrentUser = Depends(POOL_READ), db: Session = Depends(get_crm_db)):
+    out = more.duplicates(db)
+    return envelope(out["groups"], meta=out["meta"])
+
+
+@router.post("/duplicates/merge")
+def merge_duplicates(body: MergeIn, user: CurrentUser = Depends(POOL_WORK), db: Session = Depends(get_crm_db)):
+    out = more.merge(db, body.keep_id, body.drop_id, user, body.reason)
+    db.commit()
+    moved = sum(out["moved"].values())
+    return envelope(out, message=f"Merged — {moved} linked row(s) moved to the record you kept")
+
+
 # ---------------------------------------------------------------- positions + search
 
 @router.get("/positions/{requirement_id}")
@@ -323,7 +515,7 @@ def talent_pool_for_position(requirement_id: int, user: CurrentUser = Depends(PO
         from services.requirements import ensure_visible
         ensure_visible(user, req, db=db)
     rows, meta = pool.position_matches(db, req)
-    return envelope(rows, meta=meta)
+    return envelope(tgroups.attach_groups(db, rows), meta=meta)
 
 
 @router.get("")
@@ -340,4 +532,4 @@ def search_talent_pool(request: Request, page: int = 1, limit: int = 24,
     rows, meta = pool.search_pool(db, f)
     meta["summary"] = pool.describe_filters(f)
     meta["filters"] = pool.filters_to_params(f)
-    return envelope(rows, meta=meta)
+    return envelope(tgroups.attach_groups(db, rows), meta=meta)

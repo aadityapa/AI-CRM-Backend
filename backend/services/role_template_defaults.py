@@ -28,7 +28,7 @@ ROLE_TEMPLATE_DEFAULTS: dict[str, dict[str, str]] = {
         "my-leave": "view", "timesheets": "edit", "pos": "view",
         "invoices": "view", "tds": "view", "finance-reports": "view",
         "reports": "view", "rate-cards": "edit", "branch-policy": "edit",
-        "talent-pool": "view",
+        "talent-pool": "view", "e-invoices": "view",
     },
     "RMG": {
         "dashboard": "view", "customers": "view", "opportunities": "view",
@@ -36,7 +36,8 @@ ROLE_TEMPLATE_DEFAULTS: dict[str, dict[str, str]] = {
         "template-requests": "edit", "calendar": "edit", "emails": "edit",
         "activity-log": "view", "projects": "view", "my-leave": "view",
         "timesheets": "edit", "reports": "view", "branch-policy": "view",
-        "talent-pool": "view",
+        "talent-pool": "view", "bench": "edit", "screening-desk": "edit",
+        "careers-applications": "view",
     },
     "TA": {
         "dashboard": "view", "customers": "view", "opportunities": "view",
@@ -44,6 +45,7 @@ ROLE_TEMPLATE_DEFAULTS: dict[str, dict[str, str]] = {
         "template-requests": "create", "calendar": "edit", "emails": "create",
         "activity-log": "view", "my-leave": "view", "timesheets": "view",
         "reports": "view", "branch-policy": "view", "talent-pool": "view",
+        "careers-applications": "view",
     },
     "HR": {
         "dashboard": "view", "candidates": "view", "profiles": "view",
@@ -59,6 +61,7 @@ ROLE_TEMPLATE_DEFAULTS: dict[str, dict[str, str]] = {
         "my-leave": "view", "timesheets": "create", "pos": "create",
         "invoices": "create", "tds": "create", "finance-reports": "view",
         "payroll": "view", "employees": "view", "reports": "view",
-        "branch-policy": "view",
+        "branch-policy": "view", "e-invoices": "view", "received-amounts": "edit",
+        "received-tds": "edit", "expenses": "create",
     },
 }

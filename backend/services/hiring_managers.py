@@ -217,6 +217,8 @@ def ensure_requirement(db: Session, user, requirement_id: int) -> None:
 
 
 def ensure_opportunity(db: Session, user, opportunity_id: int | None) -> None:
+    from services.employee_scope import refuse_employee_only
+    refuse_employee_only(user)            # 26 Nov 2026: employees never read the deal
     if hm_scoped(user, db) and int(opportunity_id or 0) not in set(opportunity_ids_for(db, user.id)):
         raise HTTPException(status_code=404, detail="Opportunity not found")
 

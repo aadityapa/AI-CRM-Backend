@@ -1,4 +1,4 @@
-"""Screening Desk (25 Sep 2026) — RMG / GM work every TA-applied candidate in one place.
+"""RMG Desk (25 Sep 2026) — RMG / GM work every TA-applied candidate in one place.
 
 Before this, screening meant opening each opportunity's requirement, finding
 the Applied Candidates tab, opening the resume, pressing ATS, then Shortlist.
@@ -762,7 +762,7 @@ def interview_route(*, screening: str | None, stage: str | None, ai: dict | None
 
     `open` is True while RMG / GM still has to choose: screening Shortlisted,
     stage in ROUTE_STAGES, no AI L1 link yet and no manual L1 asked for or
-    booked. PURE — the Screening Desk renders exactly this.
+    booked. PURE — the RMG Desk renders exactly this.
     """
     ai = ai or {}
     rounds = rounds or {}
@@ -1128,7 +1128,7 @@ def _options(db: Session) -> dict:
             for t in ta_options(db):
                 tas[t["id"]] = {"id": t["id"], "name": t["name"], "on_desk": by_ta.get(t["id"], 0)}
     except Exception:  # noqa: BLE001 — the owners on the desk still list below
-        logger.warning("screening desk: TA list failed", exc_info=True)
+        logger.warning("RMG desk: TA list failed", exc_info=True)
     for r in desk:
         if r.ta and r.ta not in tas:
             tas[r.ta] = {"id": r.ta, "name": r.ta_name or f"User #{r.ta}", "on_desk": by_ta.get(r.ta, 0)}
@@ -1155,7 +1155,7 @@ def score_profiles(db: Session, profile_ids: list[int], user: CurrentUser) -> di
     for pid in ids:
         profile = db.get(CandidateProfile, pid)
         if profile is None or _status(profile.pipeline_status) not in DESK_STAGES:
-            skipped.append({"profile_id": pid, "reason": "Not on the screening desk"})
+            skipped.append({"profile_id": pid, "reason": "Not on the RMG desk"})
             continue
         resume = db.execute(
             select(Resume)
@@ -1187,7 +1187,7 @@ def score_profiles(db: Session, profile_ids: list[int], user: CurrentUser) -> di
         except HTTPException as exc:
             failed.append({"profile_id": pid, "reason": str(exc.detail)})
         except Exception:   # one bad file must not stop the batch
-            logger.warning("screening desk: ATS scan failed for profile %s", pid, exc_info=True)
+            logger.warning("RMG desk: ATS scan failed for profile %s", pid, exc_info=True)
             failed.append({"profile_id": pid, "reason": "The scan failed unexpectedly — try the ATS "
                                                         "button on the requirement page"})
     return {"scored": scored, "failed": failed, "skipped": skipped}

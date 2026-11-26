@@ -64,6 +64,9 @@ class Candidate(Base, TimestampMixin):
     #: any new activity or a Keep.
     pool_expired_at = sa.Column(sa.DateTime(timezone=True), nullable=True, index=True)
     pool_expiry_warned_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
+    #: TA confirmed notice / CTC / location on a call (0160, the freshness list).
+    details_confirmed_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
+    details_confirmed_by = sa.Column(sa.Integer, nullable=True)
 
     education = relationship("CandidateEducation", back_populates="candidate", cascade="all, delete-orphan")
     experience = relationship("CandidateExperience", back_populates="candidate", cascade="all, delete-orphan")

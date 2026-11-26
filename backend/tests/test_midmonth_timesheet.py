@@ -77,11 +77,14 @@ def test_period_clamps_to_onboarding_and_exit():
     assert pe_period_bounds(2026, 2, _pe(onboarding=date(2026, 2, 10))) == \
         (date(2026, 2, 10), date(2026, 2, 28))
 
-    # Exited the 20th → owes 1st..20th (exit only counts when is_exit).
+    # Exited the 20th → owes 1st..20th.
     assert pe_period_bounds(2026, 2, _pe(exit_date=date(2026, 2, 20), is_exit=True)) == \
         (date(2026, 2, 1), date(2026, 2, 20))
+    # 26 Nov 2026: an exit date not applied yet (a scheduled project close caps
+    # it straight away; the daily job sets is_exit later) ALSO ends the window —
+    # the same last day `billing_rules.last_working_day` already used.
     assert pe_period_bounds(2026, 2, _pe(exit_date=date(2026, 2, 20), is_exit=False)) == \
-        (date(2026, 2, 1), date(2026, 2, 28))
+        (date(2026, 2, 1), date(2026, 2, 20))
 
     # Both: joined 10th, exited 20th.
     assert pe_period_bounds(

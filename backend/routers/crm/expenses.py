@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, PageParams, get_crm_db, page_params, role_required
+from crm_deps import CurrentUser, PageParams, get_crm_db, page_or, page_params, role_required
 from models import Expense
 from schemas.common import envelope
 from services import expenses as svc
@@ -22,6 +22,10 @@ from services.crm_common import paginate, save_upload
 router = APIRouter(prefix="/api/expenses", tags=["expenses"])
 
 EXP_GATE = role_required("Finance")
+#: The Expenses page granted in Access Control (25 Nov 2026) opens it too:
+#: view reads, edit / create records.
+EXP_READ = page_or("expenses", EXP_GATE)
+EXP_WRITE = page_or("expenses", EXP_GATE, mode="edit")
 PROOF_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".xlsx", ".xls", ".csv",
                     ".doc", ".docx")
 PROOF_MAX_BYTES = 15 * 1024 * 1024
@@ -66,13 +70,13 @@ def _filtered(date_from: date | None, date_to: date | None, category: str | None
 
 
 @router.get("/meta")
-def expense_meta(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(EXP_GATE)):
+def expense_meta(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(EXP_READ)):
     return envelope({"categories": svc.category_list(db),
                      "paid_via": ["Bank transfer", "UPI", "Card", "Cheque", "Cash", "Other"]})
 
 
 @router.post("/proof")
-def upload_expense_proof(file: UploadFile = File(...), user: CurrentUser = Depends(EXP_GATE)):
+def upload_expense_proof(file: UploadFile = File(...), user: CurrentUser = Depends(EXP_WRITE)):
     name = (file.filename or "proof").strip()
     if not name.lower().endswith(PROOF_EXTENSIONS):
         raise HTTPException(status_code=400, detail="Upload an image, PDF, Excel or Word file as the bill")
@@ -88,7 +92,7 @@ def list_expenses(
     date_from: date | None = None, date_to: date | None = None,
     category: str | None = None,
     pp: PageParams = Depends(page_params),
-    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(EXP_GATE),
+    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(EXP_READ),
 ):
     if date_from and date_to and date_to < date_from:
         raise HTTPException(status_code=400, detail="'To' is before 'From'")
@@ -113,7 +117,7 @@ def list_expenses(
 
 @router.post("")
 def create_expense(body: ExpenseIn, db: Session = Depends(get_crm_db),
-                   user: CurrentUser = Depends(EXP_GATE)):
+                   user: CurrentUser = Depends(EXP_WRITE)):
     values = svc.clean(body.model_dump())
     e = Expense(**values, created_by=user.id)
     db.add(e)
@@ -124,7 +128,7 @@ def create_expense(body: ExpenseIn, db: Session = Depends(get_crm_db),
 
 @router.put("/{expense_id}")
 def update_expense(expense_id: int, body: ExpenseIn, db: Session = Depends(get_crm_db),
-                   user: CurrentUser = Depends(EXP_GATE)):
+                   user: CurrentUser = Depends(EXP_WRITE)):
     e = db.get(Expense, expense_id)
     if e is None:
         raise HTTPException(status_code=404, detail="Expense not found")
@@ -138,7 +142,7 @@ def update_expense(expense_id: int, body: ExpenseIn, db: Session = Depends(get_c
 
 @router.delete("/{expense_id}")
 def delete_expense(expense_id: int, db: Session = Depends(get_crm_db),
-                   user: CurrentUser = Depends(EXP_GATE)):
+                   user: CurrentUser = Depends(EXP_WRITE)):
     e = db.get(Expense, expense_id)
     if e is None:
         raise HTTPException(status_code=404, detail="Expense not found")
@@ -149,7 +153,7 @@ def delete_expense(expense_id: int, db: Session = Depends(get_crm_db),
 
 @router.get("/summary")
 def expense_summary(month: str | None = Query(default=None), period: str | None = Query(default=None),
-                    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(EXP_GATE)):
+                    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(EXP_READ)):
     """Expenses month by month inside the period + by category (the tab's charts)."""
     from services.revenue_report import Period
     try:

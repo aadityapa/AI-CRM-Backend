@@ -46,14 +46,28 @@ def desktop_required() -> bool:
     return raw not in {"1", "true", "yes", "on"}
 
 
-def handheld_block(request_headers) -> dict | None:
+def is_handheld_request(request_headers) -> bool:
+    """True when the request comes from a phone / tablet browser."""
+    if request_headers is None:
+        return False
+    ua = request_headers.get("user-agent")
+    hint = str(request_headers.get("sec-ch-ua-mobile") or "").strip()
+    return is_handheld_user_agent(ua) or hint == "?1"
+
+
+def device_kind(request_headers) -> str:
+    """"phone" (phone or tablet) or "computer" — what the Integrity tab shows."""
+    return "phone" if is_handheld_request(request_headers) else "computer"
+
+
+def handheld_block(request_headers, *, allow_phone: bool = False) -> dict | None:
     """The 403 body to send when this request comes from a handheld device and
     the rule is on; None otherwise. ``request_headers`` is any mapping with
-    ``.get`` (Starlette headers, a dict)."""
-    if not desktop_required():
+    ``.get`` (Starlette headers, a dict). ``allow_phone`` is the interview
+    template's "Allow a phone or tablet" switch (25 Nov 2026,
+    ``services/interview/device_policy.py``)."""
+    if allow_phone or not desktop_required():
         return None
-    ua = request_headers.get("user-agent") if request_headers is not None else None
-    hint = str((request_headers.get("sec-ch-ua-mobile") if request_headers is not None else "") or "").strip()
-    if is_handheld_user_agent(ua) or hint == "?1":
+    if is_handheld_request(request_headers):
         return {"error": DESKTOP_REQUIRED_MESSAGE, "code": DESKTOP_REQUIRED_CODE}
     return None

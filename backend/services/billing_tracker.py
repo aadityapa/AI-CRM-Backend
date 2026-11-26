@@ -354,8 +354,7 @@ def billing_tracker(db: Session, f: TrackerFilters, *, export: bool = False) -> 
                       customer_approved=bool(inv is not None and inv.customer_approved_at),
                       irn=bool(inv is not None and inv.irn_number),
                       payment_status=_status(inv.payment_status) if inv is not None else None,
-                      money_in=bool(inv is not None and (float(inv.paid_amount or 0) > 0
-                                                         or float(getattr(inv, "tds_deducted", 0) or 0) > 0)))
+                      money_in=bool(inv is not None and float(inv.paid_amount or 0) > 0))
         part = getattr(inv, "split_no", None) if inv is not None else None
         po_id = inv.po_id if inv is not None else None
         bid = proj_branch.get(pid) or (po_branch.get(po_id) if po_id else None)

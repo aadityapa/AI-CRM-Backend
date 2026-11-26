@@ -405,7 +405,11 @@ def test_the_endpoints_are_gated_by_their_approval_actions():
     desk_src = (BACKEND / "routers/crm/screening_desk.py").read_text(encoding="utf-8")
     prof_src = (BACKEND / "routers/crm/candidate_profiles.py").read_text(encoding="utf-8")
     assert 'desk_gate = gated_write_action("profile.rmg_screening", "profiles")' in desk_src
-    assert desk_src.count("Depends(desk_gate)") == 5   # queue · score · tasks · results-reviewed · handed-over
+    # Reads (queue · score · tasks · handed-over) also open for the "RMG Desk" page
+    # grant (25 Nov 2026); marking results reviewed keeps the approval alone.
+    assert 'desk_read = page_or("screening-desk", desk_gate)' in desk_src
+    assert desk_src.count("Depends(desk_read)") == 4
+    assert desk_src.count("Depends(desk_gate)") == 1
     assert 'fast_track_gate = gated_write_action("profile.fast_track_internal", "profiles")' in prof_src
     route = prof_src[prof_src.index('"/{profile_id}/fast-track-to-sales"'):][:400]
     assert "Depends(fast_track_gate)" in route

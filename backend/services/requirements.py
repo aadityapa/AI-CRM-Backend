@@ -232,6 +232,8 @@ def apply_visibility(stmt: Select, user: CurrentUser,
     stays honest about what it passes. `db` lets a template / custom-role grant
     count (`sees_all_requirements`).
     """
+    from services.employee_scope import refuse_employee_only
+    refuse_employee_only(user)            # an employee reads My Workspace's open roles
     if sees_all_requirements(db, user):
         return stmt
     from services.hiring_managers import hm_scoped, requirement_clause
@@ -258,6 +260,8 @@ def ensure_visible(user: CurrentUser, req: Requirement, *, db: Session | None = 
     positions panel follows (`requirement_positions._visible_requirement`).
     Only the Sales LIST stays scoped to their own deals (`apply_visibility`);
     writes keep their own gates (creator-only edit, approvals)."""
+    from services.employee_scope import refuse_employee_only
+    refuse_employee_only(user)            # an employee reads My Workspace's open roles
     if sees_all_requirements(db, user):
         return
     from services.hiring_managers import hm_scoped, is_assigned

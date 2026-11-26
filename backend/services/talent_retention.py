@@ -60,7 +60,7 @@ OPT_OUT_EVENT = "talent_pool.candidate_opted_out"
 #: Candidate emails that only SELL a role — refused for an opted-out candidate.
 #: Everything else (interview links, round invites, reminders) is about an
 #: application the candidate is already in and still goes.
-SOURCING_EVENTS = frozenset({"candidate.opening_interest", "candidate.hiring_interest"})
+SOURCING_EVENTS = frozenset({"candidate.opening_interest", "candidate.hiring_interest", "candidate.reengagement"})
 
 _SCOPE = b"karnex-pool-optout:"
 

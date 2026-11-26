@@ -60,6 +60,14 @@ EVENT_TYPES: dict[str, tuple[str, str, int, bool]] = {
     # 7 Oct 2026 — why a recording has no screen half (not shared when the
     # interview started, an unsupported browser, or the server has it off).
     "screen_share_missing": ("Screen not recorded", "system", 0, False),
+    # Phone interviews (25 Nov 2026, services/interview/device_policy.py): the
+    # template allowed a phone, so the page reports it once and enforces the
+    # phone rules — split screen / a floating window over the interview is a
+    # strike like a tab switch; the rest is recorded for the reviewer.
+    "phone_interview": ("Interview taken on a phone / tablet", "system", 0, False),
+    "split_screen": ("Split screen / floating window", "focus", 8, True),
+    "orientation_changed": ("Phone turned sideways", "focus", 1, False),
+    "camera_interrupted": ("Camera stopped (call or another app)", "face", 4, False),
     # 24 Oct 2026 — what happened when the candidate pressed Share screen on the
     # Device Check (services/device_check.py). Informational.
     "screen_share_failed": ("Screen share failed (device check)", "system", 0, False),
@@ -277,6 +285,8 @@ def summarise(events: Iterable, *, session_status: str = "") -> dict:
         "integrity_score": score,
         "needs_review": score <= REVIEW_THRESHOLD or terminated,
         "event_count": sum(by_type.values()),
+        # Phone interviews (25 Nov 2026) — the page reports `phone_interview` once.
+        "device": "phone" if by_type.get("phone_interview") else "computer",
     }
 
 

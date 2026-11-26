@@ -155,6 +155,68 @@ def _reject_future_period(month: int, year: int) -> None:
                     f"created up to the current month.{hint}"))
 
 
+def new_draft_sheet(db: Session, project: Project, assignment: ProjectEmployee, year: int, month: int,
+                    user_id: int | None, *, generate_days: bool = True, note: str | None = None) -> Timesheet:
+    """Create one month's Draft sheet (no checks, no commit) — the ONE creation
+    path: the New timesheet button and a project's changed last working day
+    (24 Nov 2026) both use it."""
+    ts = Timesheet(
+        project_id=project.id,
+        employee_id=assignment.employee_id,
+        project_employee_id=assignment.id,
+        month=month,
+        year=year,
+        status=TimesheetStatus.DRAFT,
+    )
+    # Follow on from last month's sheet (19 Oct 2026): when it ended on the
+    # 20th (a 21st–20th cycle), this one starts on the 21st of last month —
+    # nobody has to remember to move the start date, and no day falls between.
+    follow = follow_on_window(db, project.id, assignment.employee_id, year, month, assignment)
+    follow_start = follow[0] if follow else None
+    if follow is not None:
+        ts.period_start_date = follow[0]
+        ts.period_end_date = follow[1]
+    db.add(ts)
+    db.flush()
+    # The sheet's leave choices are the assignment's leave rows — bring them onto
+    # the project's CURRENT leave policies first (12 Oct 2026: policies added on
+    # the project after the employee was mapped never reached the timesheet).
+    _sync_assignment_leave(db, assignment, project)
+    if generate_days:
+        # Mid-month join/exit: generate ONLY the days the employee was on the
+        # project. A full-month grid for a 10th-of-the-month joiner both looks
+        # wrong and bills wrong (Monthly rates count the padded days). A
+        # follow-on start (above) may begin in the previous month.
+        add_missing_days(db, ts, project, assignment)
+    log_activity(db, TimesheetActivityLog, "timesheet_id", ts.id, user_id, "TS_CREATED",
+                 f"Timesheet created for {period_label(year, month)}"
+                 + (f" — starts {follow_start.strftime('%d-%b-%Y')}, the day after last "
+                    "month's timesheet ended" if follow_start is not None else "")
+                 + (f" — {note}" if note else ""))
+    return ts
+
+
+def add_missing_days(db: Session, ts: Timesheet, project: Project, pe: ProjectEmployee | None) -> int:
+    """Generate the days of the sheet's window it does not have yet. Returns how many."""
+    from services.timesheets import sheet_period_bounds
+    window_start, window_end = sheet_period_bounds(ts, pe)
+    have = set(db.execute(select(TimesheetEntry.entry_date)
+                          .where(TimesheetEntry.timesheet_id == ts.id)).scalars().all())
+    days = [d for d in date_range(window_start, window_end) if d not in have]
+    if not days:
+        return 0
+    holiday_dates = holidays_for_project_range(db, project, window_start, window_end)
+    ensure_project_branch_id(db, project, pe=pe)
+    policy = effective_billing_policy(db, project, pe=pe)
+    branch = resolve_timesheet_display_branch(db, project, pe=pe)
+    for d in days:
+        db.add(build_generated_entry(
+            timesheet_id=ts.id, d=d, holiday_dates=holiday_dates,
+            project=project, policy=policy, branch=branch,
+        ))
+    return len(days)
+
+
 @router.post("")
 def create_timesheet(
     body: TimesheetCreate,
@@ -216,50 +278,8 @@ def create_timesheet(
             data=timesheet_detail_out(db, duplicate, entries),
             message="Timesheet already exists for this period",
         )
-    ts = Timesheet(
-        project_id=body.project_id,
-        employee_id=body.employee_id,
-        project_employee_id=assignment.id,
-        month=body.month,
-        year=body.year,
-        status=TimesheetStatus.DRAFT,
-    )
-    # Follow on from last month's sheet (19 Oct 2026): when it ended on the
-    # 20th (a 21st–20th cycle), this one starts on the 21st of last month —
-    # nobody has to remember to move the start date, and no day falls between.
-    follow = follow_on_window(db, body.project_id, body.employee_id,
-                              body.year, body.month, assignment)
-    follow_start = follow[0] if follow else None
-    if follow is not None:
-        ts.period_start_date = follow[0]
-        ts.period_end_date = follow[1]
-    db.add(ts)
-    db.flush()
-    # The sheet's leave choices are the assignment's leave rows — bring them onto
-    # the project's CURRENT leave policies first (12 Oct 2026: policies added on
-    # the project after the employee was mapped never reached the timesheet).
-    _sync_assignment_leave(db, assignment, project)
-    if body.generate_days:
-        pe = assignment
-        from services.timesheets import sheet_period_bounds
-        window_start, window_end = sheet_period_bounds(ts, pe)
-        holiday_dates = holidays_for_project_range(db, project, window_start, window_end)
-        ensure_project_branch_id(db, project, pe=pe)
-        policy = effective_billing_policy(db, project, pe=pe)
-        branch = resolve_timesheet_display_branch(db, project, pe=pe)
-        # Mid-month join/exit: generate ONLY the days the employee was on the
-        # project. A full-month grid for a 10th-of-the-month joiner both looks
-        # wrong and bills wrong (Monthly rates count the padded days). A
-        # follow-on start (above) may begin in the previous month.
-        for d in date_range(window_start, window_end):
-            db.add(build_generated_entry(
-                timesheet_id=ts.id, d=d, holiday_dates=holiday_dates,
-                project=project, policy=policy, branch=branch,
-            ))
-    log_activity(db, TimesheetActivityLog, "timesheet_id", ts.id, user.id, "TS_CREATED",
-                 f"Timesheet created for {period_label(body.year, body.month)}"
-                 + (f" — starts {follow_start.strftime('%d-%b-%Y')}, the day after last "
-                    "month's timesheet ended" if follow_start is not None else ""))
+    ts = new_draft_sheet(db, project, assignment, body.year, body.month, user.id,
+                         generate_days=body.generate_days)
     db.commit()
     db.refresh(ts)
     entries = db.execute(

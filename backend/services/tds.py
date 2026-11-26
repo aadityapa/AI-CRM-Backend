@@ -84,6 +84,30 @@ def book(db, invoice: Invoice, figures: dict, *, section: str | None = None,
 MIN_UNDO_REASON = 10
 
 
+def return_to_tds_receipts(db, payments) -> Decimal:
+    """Give the money of these "TDS received" lines back to the Received TDS
+    entries they came from (26 Nov 2026). Returns the total given back.
+
+    A line mapped from a Received TDS entry carries `tds_receipt_id`; deleting
+    the line without this left the entry reading ₹0 mapped AND ₹0 unallocated,
+    so that Form 16A money could never be mapped again. Call it BEFORE the lines
+    are deleted. No commit; a line with no entry is skipped."""
+    from models.finance import TdsReceipt
+
+    given = Decimal("0")
+    for pay in list(payments or []):
+        tr_id = getattr(pay, "tds_receipt_id", None)
+        if not tr_id:
+            continue
+        tr = db.get(TdsReceipt, tr_id)
+        if tr is None:
+            continue
+        amt = _d(pay.amount)
+        tr.unallocated_amount = min(_d(tr.unallocated_amount) + amt, _d(tr.amount)).quantize(TWO)
+        given += amt
+    return given
+
+
 def is_received(record: TdsRecord) -> bool:
     """Any of the TDS marked received (Form 16A in)?"""
     return _d(record.tds_paid) > 0 or bool(list(record.payments or []))
@@ -110,6 +134,7 @@ def undo_received(db, record: TdsRecord, *, reason: str = "", user=None,
         raise HTTPException(status_code=400,
                             detail=f"Say why the TDS receipt is undone (at least {MIN_UNDO_REASON} characters)")
     paid = _d(record.tds_paid)
+    return_to_tds_receipts(db, record.payments)
     for pay in list(record.payments or []):
         record.payments.remove(pay)  # off the collection, so a later record delete cannot cascade it twice
         db.delete(pay)

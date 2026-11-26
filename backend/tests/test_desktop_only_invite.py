@@ -51,4 +51,5 @@ def test_verify_and_login_both_check_the_device():
     funcs = {n.name: ast.get_source_segment(src, n) for n in tree.body
              if isinstance(n, ast.FunctionDef)}
     for name in ("candidate_invite_verify", "candidate_invite_login"):
-        assert "_handheld_block(request.headers)" in funcs[name], name
+        # 25 Nov 2026: the template may allow a phone — both routes ask it.
+        assert "_handheld_block(request.headers, allow_phone=_invite_allows_phone(record))" in funcs[name], name

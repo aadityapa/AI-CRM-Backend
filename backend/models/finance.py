@@ -162,6 +162,11 @@ class Invoice(Base):
     #: Rupee round-off folded into grand_total (0120). NULL = not rounded;
     #: 0.00 = rounded and already whole. See services.finance.apply_round_off.
     round_off = sa.Column(sa.Numeric(6, 2), nullable=True)
+    #: 0159 — Admin / CEO typed the amounts by hand to match the invoice that
+    #: was issued (24 Nov 2026): {sub_total, cgst, sgst, igst, total_gst,
+    #: round_off, grand_total, reason, by, by_name, at, previous}. NULL = the
+    #: amounts follow the lines. See services.invoice_amounts.
+    amount_override = sa.Column(JSONB, nullable=True)
     #: 0148 — per-day round off (24 Oct 2026): the rounded per-day figure and
     #: the days it bills (amount = days × per-day). NULL = not rounded.
     #: See services.proforma.round_per_day.

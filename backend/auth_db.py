@@ -2999,6 +2999,59 @@ def interview_record_job_ids(db_target: DbTarget, interview_ids) -> dict[str, st
     return {str(rid).strip(): str(job).strip() for rid, job in rows if rid and job}
 
 
+#: The report keys the interview-readiness view needs (24 Nov 2026) — scores and
+#: the verdict words, never the transcript or per-question rows.
+_READINESS_REPORT_KEYS = (
+    "score_reasons", "scoring_summary", "communication_evaluation", "communication_score",
+    "communication_required", "technical_score", "problem_solving_score", "overall_score",
+    "overall_score_percent", "recommendation", "overall_recommendation", "overall_fitment",
+    "verdict_suppressed_reason", "summary",
+)
+
+
+def interview_record_scores(db_target: DbTarget, interview_ids) -> dict[str, dict]:
+    """interview_id -> {"report": {<the score keys only>}, "final_status": …}.
+
+    Feeds `services.ai_interview_summary.summarize_interview_record`, so every
+    number agrees with the profile's AI card. ONE query, a small JSON subset
+    per row (never the whole payload). Never raises; a missing row is absent."""
+    ids = sorted({str(i).strip() for i in (interview_ids or []) if str(i or "").strip()})
+    if not ids:
+        return {}
+    out: dict[str, dict] = {}
+    try:
+        if _is_postgres(db_target):
+            pairs = ", ".join(f"'{k}', payload->'report'->'{k}'" for k in _READINESS_REPORT_KEYS)
+            with _connect_postgres(str(db_target)) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT id, jsonb_build_object({pairs}), payload->>'final_status' "
+                        "FROM interview_records WHERE id = ANY(%s)",
+                        (ids,),
+                    )
+                    rows = cur.fetchall()
+        else:
+            pairs = ", ".join(f"'{k}', json(json_extract(payload, '$.report.{k}'))" for k in _READINESS_REPORT_KEYS)
+            placeholders = ",".join("?" for _ in ids)
+            with _connect_sqlite(Path(db_target)) as conn:
+                rows = conn.execute(
+                    f"SELECT id, json_object({pairs}), json_extract(payload, '$.final_status') "
+                    f"FROM interview_records WHERE id IN ({placeholders})",
+                    ids,
+                ).fetchall()
+        for rid, report, final_status in rows:
+            if isinstance(report, str):
+                try:
+                    report = json.loads(report)
+                except Exception:  # noqa: BLE001
+                    report = {}
+            report = {k: v for k, v in (report or {}).items() if v is not None}
+            out[str(rid).strip()] = {"report": report, "final_status": final_status or "completed"}
+    except Exception:
+        return {}
+    return out
+
+
 # --- interview recovery (7 Oct 2026) ------------------------------------------
 # The worker in main.py used to `SELECT *` the 100 oldest rows every minute and
 # decide in Python; with the JSON columns that was ~3.7 MB per pass per worker
@@ -3926,6 +3979,26 @@ def _redact_snapshot_row(row: dict) -> dict:
     }
 
 
+def describe_db_target(db_target: DbTarget) -> str:
+    """A label for the store that never carries a credential (26 Nov 2026).
+
+    `str(db_target)` of a Postgres target is the full DSN — user, PASSWORD and
+    host — and the snapshot used to return it to the browser. This keeps only
+    the engine and the database name; a SQLite file keeps its file name.
+    """
+    if _is_postgres(db_target):
+        try:
+            parsed = urlparse(str(db_target))
+            name = (parsed.path or "").lstrip("/") or "database"
+            return f"postgresql · {name}"
+        except Exception:
+            return "postgresql"
+    try:
+        return f"sqlite · {Path(str(db_target)).name}"
+    except Exception:
+        return "sqlite"
+
+
 def get_database_snapshot(db_target: DbTarget, limit: int = 200) -> dict[str, Any]:
     safe_limit = max(1, min(int(limit or 200), 1000))
     tables = [
@@ -3937,7 +4010,7 @@ def get_database_snapshot(db_target: DbTarget, limit: int = 200) -> dict[str, An
         "opportunity_master",
         "customer_master",
     ]
-    snapshot: dict[str, Any] = {"target": str(db_target), "tables": {}}
+    snapshot: dict[str, Any] = {"target": describe_db_target(db_target), "tables": {}}
     if _is_postgres(db_target):
         with _connect_postgres(str(db_target)) as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:

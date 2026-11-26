@@ -1230,6 +1230,135 @@ def cancel_project_close_endpoint(
                     message="Scheduled close cancelled")
 
 
+class EndDateIn(BaseModel):
+    """Move a project's last working day (24 Nov 2026)."""
+    end_date: date
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.get("/{project_id}/end-date-preview")
+def end_date_preview(
+    project_id: int,
+    end_date: date,
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(read_projects),
+):
+    """Who moves, which Draft timesheets appear, or what blocks it — before saving."""
+    from services.project_end_date import preview
+
+    project = get_project_or_404(db, project_id)
+    return envelope(data=preview(db, project, end_date))
+
+
+@router.put("/{project_id}/end-date")
+def change_end_date_endpoint(
+    project_id: int,
+    body: EndDateIn,
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(close_projects),
+):
+    """Change the last working day of a closed / closing project. A later day
+    brings the team back (when it is still to come) and opens Draft timesheets
+    for the new months; an earlier day caps the team and removes untouched
+    sheets after it."""
+    from services.project_closure import ClosureConflict, ClosureError
+    from services.project_end_date import change_end_date
+
+    project = get_project_or_404(db, project_id)
+    try:
+        result = change_end_date(db, project, new_end=body.end_date, reason=body.reason, user=user)
+    except ClosureConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ClosureError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    db.commit()
+    db.refresh(project)
+    parts = [f"Last working day moved to {body.end_date:%d %b %Y}"]
+    if result["back_on_project"]:
+        parts.append(f"{len(result['back_on_project'])} back on the project")
+    if result["draft_created"]:
+        parts.append(f"{len(result['draft_created'])} Draft timesheet(s) created")
+    if result["draft_filled"]:
+        parts.append(f"days added to {len(result['draft_filled'])} Draft timesheet(s)")
+    if result["sheets_removed"]:
+        parts.append(f"{result['sheets_removed']} untouched timesheet(s) removed")
+    return envelope(data={**result, "project": project_out(project)}, message=" · ".join(parts))
+
+
+class StartDateIn(BaseModel):
+    """Move a project's start date — its team's onboarding (24 Nov 2026)."""
+    start_date: date
+    pe_ids: list[int] | None = Field(default=None, max_length=500)
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+def _pe_id_list(raw: str | None) -> list[int] | None:
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return [int(x) for x in raw.split(",") if x.strip()]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="pe_ids must be a list of numbers")
+
+
+@router.get("/{project_id}/start-date")
+def start_date_preview(
+    project_id: int,
+    start_date: date | None = None,
+    pe_ids: str | None = None,
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(read_projects),
+):
+    """The project's start (its team's earliest onboarding) and the team; with
+    `start_date`, what moving it would do — Draft timesheets, removals, blocks."""
+    from services.project_start_date import preview
+
+    project = get_project_or_404(db, project_id)
+    return envelope(data=preview(db, project, start_date, _pe_id_list(pe_ids)))
+
+
+@router.put("/{project_id}/start-date")
+def change_start_date_endpoint(
+    project_id: int,
+    body: StartDateIn,
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(write_projects),
+):
+    """Move the start date: the chosen people's onboarding (and billing date /
+    first rate / history) move to it; an earlier start opens Draft timesheets
+    from that month, a later one removes untouched sheets before it."""
+    from services.project_start_date import StartDateConflict, StartDateError, change_start_date
+
+    project = get_project_or_404(db, project_id)
+    try:
+        result = change_start_date(db, project, new_start=body.start_date, pe_ids=body.pe_ids,
+                                   reason=body.reason, user=user)
+    except StartDateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except StartDateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    db.commit()
+    # Leave credit for the months now on the project (idempotent per month).
+    if result["draft_created"] or result["draft_filled"]:
+        for pe in db.execute(select(ProjectEmployee).where(ProjectEmployee.project_id == project.id)).scalars():
+            if pe.onboarding_date == body.start_date:
+                try:
+                    backfill_pe_leave_credit_from_onboarding(db, pe)
+                except Exception:  # noqa: BLE001 — the date change is saved; leave catches up on sync
+                    db.rollback()
+                    logging.getLogger(__name__).warning("leave backfill after start-date change failed pe=%s", pe.id, exc_info=True)
+    parts = [f"Start date moved to {body.start_date:%d %b %Y}"]
+    if result["draft_created"]:
+        parts.append(f"{len(result['draft_created'])} Draft timesheet(s) created")
+    if result["draft_filled"]:
+        parts.append(f"days added to {len(result['draft_filled'])} Draft timesheet(s)")
+    if result["sheets_removed"]:
+        parts.append(f"{len(result['sheets_removed'])} untouched timesheet(s) removed")
+    if result["before_window"]:
+        parts.append(f"no timesheet before the data start ({', '.join(result['before_window'])})")
+    return envelope(data=result, message=" · ".join(parts))
+
+
 class TeamReleaseIn(BaseModel):
     """One release / extension date for several people of a project (4 Nov 2026)."""
     kind: str = Field(default="release", pattern="^(release|extension)$")

@@ -134,18 +134,38 @@ def list_employees(is_active: bool | None = None, department_id: int | None = No
         BENCH, DEPLOYED, deployment_by_employee, live_assignment_filter,
     )
 
+    from models.bench import BenchGroup, BenchGroupMember
+    from services import bench_desk
+
     stmt = select(Employee)
     if deployment:
+        # 26 Nov 2026 (user report: "On the bench" listed management too):
+        # bench = active, no live project AND not filed under a group that
+        # leaves the bench pool (Management, Internal staff …, Bench &
+        # Deployed ▸ Groups — the same rule as that page). `group:<id>` lists
+        # a group's members, "grouped" everyone filed under any group.
         wanted = deployment.strip().lower()
-        if wanted not in ("bench", "deployed"):
-            raise HTTPException(status_code=400,
-                                detail="Invalid deployment. Allowed: bench, deployed")
         live = (select(ProjectEmployee.id)
                 .where(ProjectEmployee.employee_id == Employee.id,
                        *live_assignment_filter(date.today()))
                 .exists())
-        stmt = stmt.where(live) if wanted == "deployed" else stmt.where(
-            Employee.is_active.is_(True), ~live)
+        out_of_pool = (select(BenchGroupMember.id)
+                       .join(BenchGroup, BenchGroup.id == BenchGroupMember.group_id)
+                       .where(BenchGroupMember.employee_id == Employee.id,
+                              BenchGroup.counts_as_bench.is_(False))
+                       .exists())
+        member_of = select(BenchGroupMember.employee_id)
+        if wanted == "deployed":
+            stmt = stmt.where(live)
+        elif wanted == "bench":
+            stmt = stmt.where(Employee.is_active.is_(True), ~live, ~out_of_pool)
+        elif wanted == "grouped":
+            stmt = stmt.where(Employee.id.in_(member_of))
+        elif wanted.startswith("group:") and wanted[6:].isdigit():
+            stmt = stmt.where(Employee.id.in_(member_of.where(BenchGroupMember.group_id == int(wanted[6:]))))
+        else:
+            raise HTTPException(status_code=400,
+                                detail="Invalid deployment. Allowed: bench, deployed, grouped, group:<id>")
     if is_active is not None:
         stmt = stmt.where(Employee.is_active.is_(is_active))
     if department_id is not None:
@@ -185,6 +205,7 @@ def list_employees(is_active: bool | None = None, department_id: int | None = No
     stmt = stmt.order_by(*_EMPLOYEE_SORTS[key]())
     items, meta = paginate(db, stmt, pp.page, pp.limit)
     deployment_map = deployment_by_employee(db, [e.id for e in items])
+    group_map = bench_desk.memberships(db, [e.id for e in items])
     rows = []
     for e in items:
         row = serialize_employee(e)
@@ -192,7 +213,18 @@ def list_employees(is_active: bool | None = None, department_id: int | None = No
         # An inactive / resigned person is neither deployed nor "on the bench".
         row["deployment_status"] = slot["status"] if (e.is_active or slot["status"] == DEPLOYED) else None
         row["current_projects"] = slot["projects"]
+        g = group_map.get(e.id)
+        row["group"] = ({"id": g["id"], "name": g["name"], "color": g["color"],
+                         "counts_as_bench": g["counts_as_bench"]} if g else None)
         rows.append(row)
+    meta = dict(meta or {})
+    try:
+        with db.begin_nested():
+            meta["groups"] = bench_desk.groups_list(db)
+            meta["bench_suggestions"] = bench_desk.bench_suggestions(db)
+    except Exception:  # noqa: BLE001 — the list never fails on the group extras
+        meta.setdefault("groups", [])
+        meta.setdefault("bench_suggestions", [])
     return envelope(rows, meta=meta)
 
 
@@ -280,7 +312,21 @@ def employee_bulk_import(file: UploadFile = File(...),
 def get_employee(employee_id: int, db: Session = Depends(get_crm_db),
                  user: CurrentUser = Depends(EMP_READ)):
     emp = get_employee_or_404(db, employee_id)
-    return envelope(serialize_employee(emp, db, detail=True))
+    data = serialize_employee(emp, db, detail=True)
+    # Where they are today + their bench group, for the page header (26 Nov 2026).
+    try:
+        with db.begin_nested():
+            from services import bench_desk
+            from services.project_closure import BENCH, DEPLOYED, deployment_by_employee
+            slot = deployment_by_employee(db, [emp.id]).get(emp.id, {"status": BENCH, "projects": []})
+            data["deployment_status"] = slot["status"] if (emp.is_active or slot["status"] == DEPLOYED) else None
+            data["current_projects"] = slot["projects"]
+            g = bench_desk.memberships(db, [emp.id]).get(emp.id)
+            data["group"] = ({"id": g["id"], "name": g["name"], "color": g["color"],
+                              "counts_as_bench": g["counts_as_bench"]} if g else None)
+    except Exception:  # noqa: BLE001 — the page never fails on the extras
+        data.setdefault("deployment_status", None)
+    return envelope(data)
 
 
 @router.get("/{employee_id}/history")

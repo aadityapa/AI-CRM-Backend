@@ -95,7 +95,7 @@ STAGE_RESUMES_REQUIREMENT = PipelineStage.ACTIVE.value
 #: 29 Sep 2026 (user report — "if Sales close or hold an opportunity it does not
 #: reflect in every login"): the pre-sourcing states are NO LONGER protected. A
 #: deal closed while its requirement waited for the Sales Head or RMG stayed in
-#: the RMG Review Queue and the Screening Desk approvals strip for ever, and RMG
+#: the RMG Review Queue and the RMG Desk approvals strip for ever, and RMG
 #: was asked to approve work that would never happen. Closing now settles it
 #: (Cancelled / Closed) and holding pauses it with `held_from_status`, so
 #: Reactivate hands it back to the exact approval step it left.

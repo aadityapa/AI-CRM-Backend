@@ -363,6 +363,10 @@ class Invoice(BaseModel):
     #: Finance recorded them — the invoice then prints an e-Invoice band with
     #: those three and a QR to the public e-invoice page. None = a plain invoice.
     einvoice: dict | None = None
+    #: Admin / CEO typed the amounts by hand (24 Nov 2026, `invoices.amount_override`):
+    #: ``{sub_total, cgst, sgst, igst, total_gst, round_off, grand_total}`` —
+    #: printed as they are, never recomputed. None = computed from the lines.
+    fixed_totals: dict | None = None
 
     @property
     def is_proforma(self) -> bool:
@@ -650,15 +654,35 @@ def round_to_rupee(amount) -> tuple:
     return exact, exact.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
 
+def fixed_totals_of(fixed: dict, intra_default: bool) -> Totals:
+    """Totals exactly as Admin / CEO typed them (`invoices.amount_override`). PURE."""
+    cgst, sgst, igst = num(fixed.get("cgst")), num(fixed.get("sgst")), num(fixed.get("igst"))
+    total_gst = num(fixed.get("total_gst")) if fixed.get("total_gst") is not None else cgst + sgst + igst
+    ro = fixed.get("round_off")
+    total = num(fixed.get("grand_total"))
+    return Totals(
+        round_off=None if ro is None else num(ro),
+        subtotal=num(fixed.get("sub_total")),
+        intra=(cgst + sgst) > 0 if (cgst + sgst + igst) > 0 else intra_default,
+        cgst=cgst, sgst=sgst, igst=igst, total_gst=total_gst, total=total,
+        amount_in_words=amount_in_words(total),
+        tax_in_words=amount_in_words(total_gst),
+    )
+
+
 def compute_totals(inv: Invoice | dict) -> Totals:
     if isinstance(inv, dict):
         items = inv.get("items") or []
         buyer = inv.get("buyer") or {}
         rounded = bool(inv.get("round_off"))
+        fixed = inv.get("fixed_totals")
     else:
         items = inv.items
         buyer = inv.buyer
         rounded = bool(getattr(inv, "round_off", False))
+        fixed = getattr(inv, "fixed_totals", None)
+    if fixed:
+        return fixed_totals_of(fixed, is_intra_state(buyer))
 
     subtotal = sum(line_amount(it) for it in items)
     intra = is_intra_state(buyer)
@@ -834,19 +858,23 @@ def sanitize_filename_part(text: str, cap: int = 80) -> str:
     return (s or "invoice")[:cap]
 
 
+def file_stem(employee: str | None, number: str | None, *, proforma: bool = False,
+              einvoice: bool = False) -> str:
+    """ONE download name for every copy of an invoice (PDF, Word, the on-screen
+    sheet's PDF): `<Employee>_<number>`, `Proforma_…` / `EInvoice_…` first."""
+    prefix = "Proforma_" if proforma else ("EInvoice_" if einvoice else "")
+    return f"{prefix}{sanitize_filename_part(employee or '')}_{sanitize_filename_part(number or DEFAULT_INVOICE_NO)}"
+
+
 def pdf_filename(inv: Invoice | dict) -> str:
     if isinstance(inv, dict):
         items = inv.get("items") or []
         no = inv.get("invoice_no") or DEFAULT_INVOICE_NO
         emp = (items[0].get("employee_name") if items and isinstance(items[0], dict)
                else (items[0].employee_name if items else "")) or ""
-    else:
-        no = inv.invoice_no or DEFAULT_INVOICE_NO
-        emp = inv.items[0].employee_name if inv.items else ""
-    prefix = ""
-    if not isinstance(inv, dict):
-        prefix = "Proforma_" if inv.is_proforma else ("EInvoice_" if inv.is_einvoice else "")
-    return f"{prefix}{sanitize_filename_part(emp)}_{sanitize_filename_part(no)}.pdf"
+        return f"{file_stem(emp, no)}.pdf"
+    emp = inv.items[0].employee_name if inv.items else ""
+    return f"{file_stem(emp, inv.invoice_no, proforma=inv.is_proforma, einvoice=inv.is_einvoice)}.pdf"
 
 
 # ---------------------------------------------------------------------------
@@ -1264,6 +1292,10 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
             billing_hours=num(line.qty),
             rate_per_hour=num(line.rate),
         )
+        # The stored line amount is what was invoiced — never qty × rate
+        # recomputed (24 Nov 2026: a 4-decimal qty drifted totals by rupees).
+        if line.amount is not None:
+            item.amount_override = num(line.amount)
         if breakdown and idx == 0:
             item.monthly_cost = breakdown["monthly_cost"]
             item.leave_days = breakdown["leave_days"]
@@ -1308,6 +1340,7 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
         kind=str(getattr(invoice, "kind", None) or "Tax"),
         invoice_format=normalize_invoice_format(getattr(invoice, "invoice_format", None)),
         round_off=getattr(invoice, "round_off", None) is not None,
+        fixed_totals=getattr(invoice, "amount_override", None) or None,
         einvoice=einv,
         seller=seller,
         bank=bank_from_settings(db, customer_id),

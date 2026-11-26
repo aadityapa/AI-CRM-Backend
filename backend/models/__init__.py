@@ -65,3 +65,9 @@ from models.user_access_log import UserAccessLog  # noqa: F401
 from models.work_desk_marks import WorkDeskMark  # noqa: F401
 from models.candidate_resumes import CandidateResume  # noqa: F401
 from models.talent_pool import SkillSynonym, TalentSavedSearch, TalentSkillIndex  # noqa: F401
+from models.bench import (  # noqa: F401
+    BenchGroup, BenchGroupMember, EmployeeDailyActivity, EmployeeResume, EmployeeResumeVersion, EmployeeTask,
+    TalentGroup, TalentGroupMember,
+)
+from models.training import CandidateMerge, TrainingInterview, TrainingPlan  # noqa: F401
+from models.joining_documents import EmployeeJoiningDocument, JoiningDocumentType  # noqa: F401

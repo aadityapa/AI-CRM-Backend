@@ -109,6 +109,7 @@ from auth_db import (
     delete_interview_record,
     delete_interview_schedule,
     delete_interview_schedule_by_token,
+    describe_db_target,
     get_database_snapshot,
     get_interview_record_payload,
     get_interview_progress_by_invite,
@@ -178,6 +179,7 @@ from services.interview import conversation as interview_conversation
 from services.interview import skill_bank as interview_skill_bank
 from services.interview import skill_bank_fill as interview_skill_bank_fill
 from services.interview import proctoring as interview_proctoring
+from services.interview import device_policy as interview_device_policy
 from services import ai_models, template_archive
 from services.report_links import ai_report_link
 from utils.interview_limits import (
@@ -1878,7 +1880,39 @@ def _require_user(request: Request, allowed_roles: set[str] | None = None):
     role = str(payload.get("role", "")).lower()
     if allowed_roles and role not in allowed_roles:
         return None, JSONResponse({"error": "Forbidden for this role."}, status_code=403)
+    # 25 Nov 2026: the staff-only HR pages (dashboard, schedules, records) list every
+    # candidate — an employee-only login (Employee + Interviewer) is refused them.
+    if allowed_roles == {"hr"} and _is_employee_only_username(str(payload.get("sub") or "")):
+        from services.employee_scope import PLATFORM_REFUSAL
+        return None, JSONResponse({"error": PLATFORM_REFUSAL}, status_code=403)
     return payload, None
+
+
+_EMPLOYEE_ONLY_CACHE: dict[str, tuple[float, bool]] = {}
+_EMPLOYEE_ONLY_TTL_S = 60.0
+
+
+def _is_employee_only_username(username: str) -> bool:
+    """Does this login hold only Employee (+ Interviewer)? Cached 60 s per login;
+    any lookup failure answers False (never locks a staff login out)."""
+    if not username or username.startswith("invite-"):
+        return False
+    now = time.time()
+    hit = _EMPLOYEE_ONLY_CACHE.get(username)
+    if hit and now - hit[0] < _EMPLOYEE_ONLY_TTL_S:
+        return hit[1]
+    value = False
+    try:
+        from crm_deps import _user_access_for_username
+        from services.employee_scope import names_are_employee_only
+        found = _user_access_for_username(username)
+        value = bool(found and found[1] and names_are_employee_only(found[1]))
+    except Exception:
+        value = False
+    if len(_EMPLOYEE_ONLY_CACHE) > 5000:
+        _EMPLOYEE_ONLY_CACHE.clear()
+    _EMPLOYEE_ONLY_CACHE[username] = (now, value)
+    return value
 
 
 #: CRM roles allowed to read interview reports / candidate interview data.
@@ -1936,6 +1970,11 @@ def _require_interview_report_reader(request: Request, tab: str = "iv:candidates
     template_mode = None if found is None else found[2]
     if crm_roles and crm_roles & {"Admin", "CEO"}:
         return payload, None
+    # 25 Nov 2026: an employee-only login (Employee + Interviewer) never reads the
+    # candidate reports, whatever its role grants — its own are under My Workspace.
+    from services.employee_scope import PLATFORM_REFUSAL, names_are_employee_only
+    if crm_roles and names_are_employee_only(crm_roles):
+        return None, JSONResponse({"error": PLATFORM_REFUSAL}, status_code=403)
     if crm_roles and template_mode is not None:        # templated → the template decides
         if template_mode:
             return payload, None
@@ -1944,7 +1983,7 @@ def _require_interview_report_reader(request: Request, tab: str = "iv:candidates
     if crm_roles and crm_roles & _REPORT_READER_CRM_ROLES:
         return payload, None
     # A screener whose access is a custom role / template (GM) reviews AI results
-    # from the Screening Desk — the report page is part of that job.
+    # from the RMG Desk — the report page is part of that job.
     if crm_roles is not None and _screens_as_rmg_for_request(request):
         return payload, None
     if crm_roles:
@@ -1953,6 +1992,88 @@ def _require_interview_report_reader(request: Request, tab: str = "iv:candidates
     if str(payload.get("role", "")).lower() == "hr":
         return payload, None
     return None, JSONResponse({"error": "Forbidden for this role."}, status_code=403)
+
+
+#: Built-in roles that work the Interview Platform's staff pages — the shell's
+#: INTERVIEW_VIEW_ROLES (frontend lib/rbac.ts). Admin / CEO always pass.
+_HR_STAFF_ROLES: tuple[str, ...] = ("TA", "HR", "RMG")
+
+
+def _forbidden(message: str = "Forbidden for this role.") -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=403)
+
+
+def _require_hr_staff(
+    request: Request,
+    *tabs: str,
+    roles: tuple[str, ...] = _HR_STAFF_ROLES,
+    mode: str = "view",
+    legacy_ok: bool = True,
+    screener_ok: bool = True,
+):
+    """Auth for the Interview Platform's staff endpoints (26 Nov 2026).
+
+    Every CRM login is ALSO created as a legacy ``role = 'hr'`` user
+    (`users_admin.create_user`), so ``_require_user(request, {"hr"})`` on its
+    own let Sales, Finance, a GM, a Hiring Manager or an Interviewer read every
+    transcript and report — and delete or re-status them. This adds the CRM
+    rule on top of the bearer check:
+
+      * Admin / CEO always pass.
+      * An employee-only login (Employee + Interviewer) never passes.
+      * A login whose roles carry Interview Platform tab grants is judged by
+        them: any of ``tabs`` granted at ``mode`` passes.
+      * Otherwise one of ``roles`` must be held; with ``screener_ok`` a login
+        that takes the RMG screening decision (the GM custom role) passes too.
+      * A login with NO CRM role (a classic HR platform user, or the CRM DB is
+        unreachable) keeps the legacy rule — legacy 'hr' only, and only when
+        ``legacy_ok``.
+
+    An invite (candidate interview) token never passes. Returns
+    ``(payload, error_response)`` like ``_require_user``.
+    """
+    payload, err = _require_user(request, {"hr", "candidate"})
+    if err:
+        return None, err
+    username = str(payload.get("sub") or "")
+    if not username or username.startswith("invite-") or payload.get("invite_token"):
+        return None, _forbidden()
+    try:
+        from crm_deps import _user_access_for_username
+        from services.access_registry import mode_satisfies
+        from services.employee_scope import PLATFORM_REFUSAL, names_are_employee_only
+    except Exception:
+        _user_access_for_username = None  # type: ignore[assignment]
+    has_crm_roles = False
+    denied_by_grant = False
+    for tab in (tabs or (None,)):
+        found = _user_access_for_username(username, tab) if _user_access_for_username else None
+        if found is None:            # CRM unreachable → legacy rule below
+            break
+        _uid, crm_roles, template_mode = found
+        if not crm_roles:            # no CRM role → legacy rule below
+            break
+        has_crm_roles = True
+        if crm_roles & {"Admin", "CEO"}:
+            return payload, None
+        if names_are_employee_only(crm_roles):
+            return None, _forbidden(PLATFORM_REFUSAL)
+        if tab and template_mode is not None:      # the role's grants decide
+            if mode_satisfies(template_mode or None, mode):
+                return payload, None
+            denied_by_grant = True
+            continue
+        if crm_roles & set(roles):
+            return payload, None
+    if has_crm_roles:
+        if screener_ok and "RMG" in roles and not denied_by_grant and _screens_as_rmg_for_request(request):
+            return payload, None
+        if denied_by_grant:
+            return None, _forbidden("Your role does not grant this Interview Platform page — ask Admin / CEO.")
+        return None, _forbidden()
+    if legacy_ok and str(payload.get("role", "")).lower() == "hr":
+        return payload, None
+    return None, _forbidden()
 
 
 def _actor_label(request: Request) -> str | None:
@@ -2941,7 +3062,7 @@ try:
 except Exception as err:
     logger.error(
         "auth.db.init.failed",
-        extra={"event": "auth.db.init.failed", "target": str(AUTH_DB_TARGET), "error": str(err)},
+        extra={"event": "auth.db.init.failed", "target": describe_db_target(AUTH_DB_TARGET), "error": str(err)},
     )
     if _postgres_configured:
         raise
@@ -3226,7 +3347,7 @@ async def setup(
     candidate_role: str = Form(""),
     jobId: str = Form(""),
 ):
-    payload, auth_err = _require_user(request, {"hr", "manager", "admin"})
+    payload, auth_err = _require_hr_staff(request, "iv:dashboard")
     if auth_err:
         return auth_err
     setup_session_key = _session_key_from_payload(payload)
@@ -3615,7 +3736,7 @@ async def extract_skills(
     candidate_email: str = Form(""),
     candidate_role: str = Form(""),
 ):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:templates", "iv:dashboard")
     if auth_err:
         return auth_err
     safe_mode_on = str(safe_mode).strip().lower() in {"1", "true", "yes", "on"}
@@ -5527,7 +5648,7 @@ def _report_response_from_persisted_record(rec: dict) -> dict:
 
 @app.post("/report")
 def report(request: Request, secret: str = Form(...)):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates")
     if auth_err:
         return auth_err
     if not hmac.compare_digest(str(secret or ""), str(_effective_report_code() or "")):
@@ -5584,7 +5705,7 @@ def report(request: Request, secret: str = Form(...)):
 
 @app.get("/hr-records")
 def hr_records(request: Request):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates")
     if auth_err:
         return auth_err
     _kick_recovery_async()
@@ -5614,7 +5735,7 @@ def hr_records(request: Request):
 
 @app.get("/hr/database")
 def hr_database(request: Request, limit: int = 200):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, roles=(), legacy_ok=False, screener_ok=False)
     if auth_err:
         return auth_err
     return get_database_snapshot(AUTH_DB_TARGET, limit=limit)
@@ -5626,7 +5747,7 @@ def hr_answer_integrity_diagnostics(
     limit: int = 100,
     since_minutes: int = 240,
 ):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, roles=(), legacy_ok=False, screener_ok=False)
     if auth_err:
         return auth_err
 
@@ -5793,7 +5914,7 @@ def hr_dashboard(request: Request, limit: int = 500):
     - candidates: [{id,name,email,role,interviews:[...]}]
     - sessions: [{id,name,date,category}]
     """
-    user, auth_err = _require_user(request, {"hr"})
+    user, auth_err = _require_hr_staff(request, "iv:dashboard", "iv:candidates")
     if auth_err:
         return auth_err
     hr_user = str((user or {}).get("sub", "hr")).strip().lower() or "hr"
@@ -6030,7 +6151,7 @@ def hr_interview_detail(request: Request, interview_id: str):
     Return the complete stored interview session record for HR drill-down:
     questions, answers, per-turn info, and final report.
     """
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates", "iv:dashboard")
     if auth_err:
         return auth_err
     rec = get_interview_record_payload(AUTH_DB_TARGET, interview_id)
@@ -6051,7 +6172,7 @@ def hr_patch_interview_status(request: Request, interview_id: str, payload: dict
     Update HR-facing interview status (Selected / Pending Review / Rejected).
     Persists as hr_interview_status on the interview record payload.
     """
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates", mode="edit")
     if auth_err:
         return auth_err
     raw = payload.get("status")
@@ -6162,7 +6283,7 @@ def _delete_interview_runtime_artifacts(interview_id: str, record: dict | None) 
 @app.delete("/hr/interviews/{interview_id}")
 def hr_interview_delete(request: Request, interview_id: str):
     """Delete one interview/report record and directly associated artifacts."""
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates", roles=("TA", "HR"), mode="edit", screener_ok=False)
     if auth_err:
         return auth_err
     rid = str(interview_id or "").strip()
@@ -6848,7 +6969,7 @@ async def hr_exclude_question_from_score(
     question_index: int,
 ):
     """Exclude one evaluated question from final score aggregates (HR moderation)."""
-    payload, auth_err = _require_user(request, {"hr"})
+    payload, auth_err = _require_hr_staff(request, "iv:candidates", mode="edit")
     if auth_err:
         return auth_err
     try:
@@ -7031,7 +7152,7 @@ def hr_candidate_delete(request: Request, candidate_id: str):
     registration_data) inside a transaction, then wipes file-backed JSON,
     proctor reports, learning rows, and the in-memory invite session.
     """
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates", roles=("TA", "HR"), mode="edit", screener_ok=False)
     if auth_err:
         return auth_err
     _enforce_crm_roles(request, "TA", "HR", tab="iv:candidates", mode="edit")  # Reports (destructive): Admin/TA/HR
@@ -7180,7 +7301,7 @@ def network_info(request: Request):
 
 @app.get("/masters/opportunities")
 def master_opportunities(request: Request, q: str = "", limit: int = 20):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:templates", "iv:dashboard")
     if auth_err:
         return auth_err
     return {"items": search_master_values(AUTH_DB_TARGET, "opportunity", q, limit)}
@@ -7188,7 +7309,7 @@ def master_opportunities(request: Request, q: str = "", limit: int = 20):
 
 @app.post("/masters/opportunities")
 def master_opportunity_create(request: Request, payload: dict = Body(default_factory=dict)):
-    user, auth_err = _require_user(request, {"hr"})
+    user, auth_err = _require_hr_staff(request, "iv:templates", "iv:dashboard")
     if auth_err:
         return auth_err
     value = str(payload.get("value") or payload.get("opportunityId") or payload.get("opportunity_id") or "").strip()
@@ -7200,7 +7321,7 @@ def master_opportunity_create(request: Request, payload: dict = Body(default_fac
 
 @app.get("/masters/customers")
 def master_customers(request: Request, q: str = "", limit: int = 20):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:templates", "iv:dashboard")
     if auth_err:
         return auth_err
     return {"items": search_master_values(AUTH_DB_TARGET, "customer", q, limit)}
@@ -7208,7 +7329,7 @@ def master_customers(request: Request, q: str = "", limit: int = 20):
 
 @app.post("/masters/customers")
 def master_customer_create(request: Request, payload: dict = Body(default_factory=dict)):
-    user, auth_err = _require_user(request, {"hr"})
+    user, auth_err = _require_hr_staff(request, "iv:templates", "iv:dashboard")
     if auth_err:
         return auth_err
     value = str(payload.get("value") or payload.get("customerName") or payload.get("customer_name") or "").strip()
@@ -7270,6 +7391,10 @@ async def job_config(
     if isinstance(weights_obj, dict) and interview_proctoring.WEIGHTS_KEY in weights_obj:
         weights_obj[interview_proctoring.WEIGHTS_KEY] = interview_proctoring.clean_config(
             weights_obj[interview_proctoring.WEIGHTS_KEY])
+    # Devices (25 Nov 2026): "Allow a phone or tablet" — normalised, never refused.
+    if isinstance(weights_obj, dict) and interview_device_policy.WEIGHTS_KEY in weights_obj:
+        weights_obj[interview_device_policy.WEIGHTS_KEY] = interview_device_policy.clean_config(
+            weights_obj[interview_device_policy.WEIGHTS_KEY])
     mq_list: list = []
     mq_raw = (manualQuestions or "").strip()
     if mq_raw:
@@ -7818,7 +7943,7 @@ async def template_test_prompt(
 
 @app.get("/job/configs")
 def job_configs(request: Request):
-    _, auth_err = _require_user(request, {"hr", "manager", "admin"})
+    _, auth_err = _require_hr_staff(request, "iv:templates", "iv:dashboard", "iv:candidates")
     if auth_err:
         return auth_err
     # Archive tab (10 Oct 2026): a template whose opportunity is closed is
@@ -8886,7 +9011,7 @@ async def proctor_end_session(
 
 @app.get("/proctor/report/{candidate_id}")
 def proctor_report(request: Request, candidate_id: str):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:integrityLogs", "iv:candidates")
     if auth_err:
         return auth_err
     reports = _load_proctor_reports()
@@ -8907,7 +9032,7 @@ def proctor_report(request: Request, candidate_id: str):
 
 @app.get("/hr-record/{record_id}")
 def hr_record(request: Request, record_id: str):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates")
     if auth_err:
         return auth_err
     # Prefer DB snapshot payload (admin + scheduled invite flows), fallback to file-based records.
@@ -8924,7 +9049,7 @@ def hr_record(request: Request, record_id: str):
 
 @app.get("/hr-record/{record_id}/download")
 def hr_record_download(request: Request, record_id: str, format: str = "json"):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:candidates")
     if auth_err:
         return auth_err
     record = get_interview_record_payload(AUTH_DB_TARGET, record_id)
@@ -9189,6 +9314,32 @@ def models(request: Request):
     }
 
 
+def _auth_failure(message: str, status_code: int, code: str) -> JSONResponse:
+    """The one shape of a failed /auth/login or /auth/register (26 Nov 2026):
+    a real HTTP status, the same `error` text the screens already show, and a
+    short `code` a caller can branch on."""
+    return JSONResponse({"error": message, "code": code}, status_code=status_code)
+
+
+def _login_failure_status(message: str) -> tuple[int, str]:
+    """PURE. verify_login's message → (status, code). Wrong credentials and an
+    unknown user answer the SAME 401 so a caller cannot tell which it was."""
+    text = (message or "").lower()
+    if "required" in text:
+        return 400, "missing_credentials"
+    if "deactivated" in text or "inactive" in text or "disabled" in text:
+        return 403, "account_inactive"
+    return 401, "invalid_credentials"
+
+
+def _register_failure_status(message: str) -> tuple[int, str]:
+    """PURE. register_user's ValueError text → (status, code)."""
+    text = (message or "").lower()
+    if "already exists" in text or "duplicate" in text:
+        return 409, "already_exists"
+    return 400, "invalid_registration"
+
+
 @app.post("/auth/register")
 def auth_register(
     full_name: str = Form(""),
@@ -9221,7 +9372,10 @@ def auth_register(
         )
         return {"status": "ok", "user": user}
     except ValueError as err:
-        return {"error": str(err)}
+        # A failed registration answers a real error status (26 Nov 2026) —
+        # it used to be 200 with {"error"}, which read as success to anything
+        # that judges by the status code.
+        return _auth_failure(str(err), *_register_failure_status(str(err)))
 
 
 @app.post("/auth/login")
@@ -9238,7 +9392,8 @@ def auth_login(
         client_ip=request.client.host if request.client else "unknown",
     )
     if not result.get("success"):
-        return {"error": result.get("message", "Login failed.")}
+        message = str(result.get("message") or "Login failed.")
+        return _auth_failure(message, *_login_failure_status(message))
     user = result.get("user", {})
     logger.info(
         "auth.login.success",
@@ -9411,7 +9566,7 @@ def hr_schedule_interview(
     candidate_id: int = Form(0),      # optional Karnex CRM candidate id (Phase 5)
     opportunity_id: int = Form(0),    # optional Karnex CRM opportunity id (Phase 5)
 ):
-    payload, auth_err = _require_user(request, {"hr"})
+    payload, auth_err = _require_hr_staff(request, "iv:dashboard", roles=("TA", "HR"), mode="edit", screener_ok=False)
     if auth_err:
         return auth_err
     _enforce_crm_roles(request, "TA", "HR", tab="iv:dashboard", mode="edit")  # HR Setup / scheduling: Admin/TA/HR
@@ -9525,7 +9680,7 @@ def hr_schedule_interview(
 
 @app.get("/hr/schedules")
 def hr_schedules(request: Request):
-    payload, auth_err = _require_user(request, {"hr"})
+    payload, auth_err = _require_hr_staff(request, "iv:dashboard")
     if auth_err:
         return auth_err
     rows = list_interview_schedules(AUTH_DB_TARGET, str(payload.get("sub", "hr")))
@@ -9557,7 +9712,7 @@ def hr_schedules(request: Request):
 
 @app.delete("/hr/schedules/{schedule_id}")
 def hr_schedule_delete(request: Request, schedule_id: str):
-    payload, auth_err = _require_user(request, {"hr"})
+    payload, auth_err = _require_hr_staff(request, "iv:dashboard", roles=("TA", "HR"), mode="edit", screener_ok=False)
     if auth_err:
         return auth_err
     ok = delete_interview_schedule(AUTH_DB_TARGET, schedule_id, str(payload.get("sub", "hr")))
@@ -9574,6 +9729,20 @@ def _invite_closed_response(record: dict, invite_state: str, error_message: str)
     if name:
         body["candidate_name"] = name
     return JSONResponse(body, status_code=403)
+
+
+def _invite_allows_phone(record: dict | None) -> bool:
+    """The interview template's "Allow a phone or tablet" switch for this
+    invite (25 Nov 2026). Any failure reads as "laptop / PC only"."""
+    try:
+        cfg = _extract_invite_config_from_notes(str((record or {}).get("notes") or ""))
+        jid = str(cfg.get("job_id") or cfg.get("jobId") or "").strip()
+        job = get_job_template(AUTH_DB_TARGET, jid) if jid else None
+        weights = (job or {}).get("weights") if isinstance((job or {}).get("weights"), dict) else {}
+        return interview_device_policy.allow_phone(weights)
+    except Exception:
+        logger.warning("interview.device_policy_failed", exc_info=True)
+        return False
 
 
 def _interview_format(cfg: dict, job: dict | None) -> dict:
@@ -9637,6 +9806,9 @@ def _interview_format(cfg: dict, job: dict | None) -> dict:
         # The template's anti-cheating checks (13 Nov 2026) — the Device Check
         # and the rules page read them before sign-in.
         "proctoring": interview_proctoring.public_config(weights if job else {}),
+        # Phone / tablet allowed for this interview (25 Nov 2026) — the page
+        # picks the phone layout and the phone rules from it before sign-in.
+        "devices": interview_device_policy.public_config(weights if job else {}),
     }
 
 
@@ -9797,7 +9969,8 @@ def candidate_invite_verify(token: str, request: Request, email: str = Form(""),
 
     # Laptop / PC only (12 Oct 2026): a phone or tablet never verifies, and
     # no attempt is spent — the candidate simply opens the link on a computer.
-    handheld = _handheld_block(request.headers)
+    # Unless the template allows a phone (25 Nov 2026, device_policy).
+    handheld = _handheld_block(request.headers, allow_phone=_invite_allows_phone(record))
     if handheld:
         return JSONResponse(handheld, status_code=403)
 
@@ -9892,7 +10065,8 @@ def candidate_invite_login(token: str, request: Request):
             "This interview was terminated due to policy violations. The link is no longer valid.",
         )
 
-    handheld = _handheld_block(request.headers)  # laptop / PC only (12 Oct 2026)
+    # Laptop / PC only (12 Oct 2026) unless the template allows a phone (25 Nov 2026).
+    handheld = _handheld_block(request.headers, allow_phone=_invite_allows_phone(record))
     if handheld:
         return JSONResponse(handheld, status_code=403)
 
@@ -10514,6 +10688,7 @@ def _integrity_rows() -> list[dict]:
             "by_type": summary["by_type"],
             "integrity_score": summary["integrity_score"],
             "needs_review": summary["needs_review"],
+            "device": summary.get("device", "computer"),
             # Kept for older clients; the detail endpoint returns the full timeline.
             "tab_switch_count": summary["by_family"].get("tab", 0),
             "extra_face_count": summary["by_family"].get("face", 0),
@@ -10602,7 +10777,7 @@ def _integrity_payload() -> dict:
 
 
 def _integrity_auth(request: Request):
-    _, auth_err = _require_user(request, {"hr"})
+    _, auth_err = _require_hr_staff(request, "iv:integrityLogs")
     if auth_err:
         return auth_err
     _enforce_crm_roles(request, "TA", "HR", "RMG", tab="iv:integrityLogs")  # Integrity: Admin/CEO/TA/HR/RMG by role; a template may grant it to anyone
@@ -10735,6 +10910,7 @@ def interview_integrity_detail(request: Request, invite_token: str):
         "strikes": summary["strikes"],
         "by_family": summary["by_family"],
         "by_type": summary["by_type"],
+        "device": summary.get("device", "computer"),
         "violations_log": timeline,
         # 22 Sep 2026: the whole-session recording. `available: False` carries a
         # reason so the tab can say WHY rather than showing an empty player;

@@ -851,7 +851,7 @@ def rescore_requirement(db: Session, req: Requirement, user_id: int | None,
                         limit: int = RESCORE_MAX) -> dict:
     """Score every live applicant of `req` again — after RMG / GM add or change
     the JD (text or Word / PDF) or the skills (30 Sep 2026, user report: the
-    Screening Desk read "Could not score" because the position had nothing to
+    RMG Desk read "Could not score" because the position had nothing to
     score against, and adding the JD later changed nothing).
 
     Covers resume rows still Pending_Scan or Scored (never a Shortlisted /

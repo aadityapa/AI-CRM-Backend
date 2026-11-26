@@ -6,7 +6,7 @@ the main version cannot be removed; every live position is scored against
 every version with the deterministic ATS and >= 60 reads "Good fit"; positions
 the candidate is already in are flagged and sorted last; multi-apply applies
 each position through the Apply button's own path with the version TA chose,
-and one refusal never blocks the others; only TA may multi-apply.
+and one refusal never blocks the others; TA and RMG / GM may multi-apply.
 
 Run:  cd backend && python -m pytest tests/test_candidate_resumes.py -q
 """
@@ -203,11 +203,18 @@ def test_multi_apply_uses_the_chosen_version_and_never_blocks_on_one_refusal(db,
     assert out["message"] == "Applied to 1 of 3 positions"
 
 
-def test_only_ta_may_multi_apply_or_ask_the_ai():
+def test_ta_and_rmg_may_multi_apply_or_ask_the_ai(db, monkeypatch):
+    # 24 Nov 2026: RMG / GM apply straight from the Talent Pool too.
     from routers.crm import candidate_resumes as router
-    assert router.ta_gate(user=TA) is TA
+    from services import action_permissions
+    monkeypatch.setattr(action_permissions, "screens_as_rmg", lambda _db, u: u.id == 7)
+    assert router.APPLY_GATE(user=TA, db=db) is TA
+    rmg = CurrentUser(id=3, username="r", full_name="Rita", roles={"RMG"})
+    assert router.APPLY_GATE(user=rmg, db=db) is rmg
+    gm = CurrentUser(id=7, username="g", full_name="Gopal", roles={"GM"})
+    assert router.APPLY_GATE(user=gm, db=db) is gm
     with pytest.raises(HTTPException) as e:
-        router.ta_gate(user=SALES)
+        router.APPLY_GATE(user=SALES, db=db)
     assert e.value.status_code == 403
 
 

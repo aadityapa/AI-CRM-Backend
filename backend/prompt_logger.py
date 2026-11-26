@@ -264,14 +264,16 @@ def init_prompt_log_table(db_target: str) -> None:
     columns, and price the rows written before costs were stored."""
     try:
         if _is_postgres(db_target):
-            import psycopg2 as pg
-            with pg.connect(db_target) as conn:
+            conn = _connect(db_target)
+            try:
                 with conn.cursor() as cur:
                     cur.execute(_POSTGRES_CREATE)
                     _ensure_added_columns_postgres(cur)
                     for stmt in _INDEX_STMTS:
                         cur.execute(stmt)
                 conn.commit()
+            finally:
+                conn.close()
         else:
             db_path = Path(db_target)
             db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,9 +324,82 @@ def backfill_prompt_log_costs(db_target: str) -> int:
     return updated
 
 
+class _PooledConn:
+    """A connection borrowed from the login store's pool (`auth_db._get_pg_pool`).
+
+    25 Nov 2026: AI Costs answered "password authentication failed for user
+    karnex_app" while logins kept working. Logins borrow from a pool opened at
+    start-up; the AI-call log opened a NEW connection on every read / write, so it
+    was the first thing to fail when the database refused new sign-ins (a password
+    changed after the app started, or a connection limit). Borrowing from the same
+    pool means the AI-call log works exactly as long as logins do. `close()` hands
+    the connection back (rolled back) instead of closing it."""
+
+    __slots__ = ("_conn", "_pool")
+
+    def __init__(self, conn, pool):
+        self._conn = conn
+        self._pool = pool
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        except Exception:
+            pass
+        return False
+
+    def close(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            self._pool.putconn(conn, close=bool(getattr(conn, "closed", 0)))
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _connect(db_target: str):
+    """A connection to the AI-call log store. Postgres: borrowed from the same pool
+    logins use (see `_PooledConn`), a direct connection only when pooling is off or
+    the pool cannot be made. Callers always `close()` it."""
     if _is_postgres(db_target):
         import psycopg2 as pg
+        try:
+            from auth_db import _get_pg_pool
+
+            pool = _get_pg_pool(db_target)
+        except Exception:
+            pool = None
+        if pool is not None:
+            try:
+                conn = pool.getconn()
+                if getattr(conn, "closed", 0):
+                    pool.putconn(conn, close=True)
+                    conn = pool.getconn()
+            except Exception:       # pool exhausted / broken — fall back to a direct one
+                conn = None
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                return _PooledConn(conn, pool)
         return pg.connect(db_target)
     return sqlite3.connect(str(db_target))
 
@@ -384,11 +459,13 @@ def _write_db_log(db_target: str, entry: dict) -> bool:
         if _is_postgres(db_target):
             placeholders = ", ".join(["%s"] * len(cols))
             sql = f"INSERT INTO ai_prompt_logs ({', '.join(cols)}) VALUES ({placeholders}) ON CONFLICT (id) DO NOTHING"
-            import psycopg2 as pg
-            with pg.connect(db_target) as conn:
+            conn = _connect(db_target)
+            try:
                 with conn.cursor() as cur:
                     cur.execute(sql, vals)
                 conn.commit()
+            finally:
+                conn.close()
         else:
             placeholders = ", ".join(["?"] * len(cols))
             sql = f"INSERT OR IGNORE INTO ai_prompt_logs ({', '.join(cols)}) VALUES ({placeholders})"

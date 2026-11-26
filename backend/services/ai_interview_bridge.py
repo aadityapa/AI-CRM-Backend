@@ -356,6 +356,61 @@ def ensure_l1_template_ready(
         raise HTTPException(status_code=400, detail=status["reason"])
 
 
+def template_cfg(job_id: str | None, skills) -> dict:
+    """The schedule's packed interview config: the template's own timing / count /
+    difficulty / switches over the CRM defaults, and `skills` as the skills to ask
+    on. Shared by the AI L1 and the training interviews (25 Nov 2026)."""
+    cfg = {
+        "job_id": job_id,
+        "final_skills": [s.lower() for s in skills],
+        "num_q": int(os.getenv("CRM_AI_L1_NUM_QUESTIONS", "5")),
+        "difficulty": os.getenv("CRM_AI_L1_DIFFICULTY", "medium"),
+        "followup_mode": "false",
+        "timing_mode": "count",
+        "time_limit_sec": 0,
+        "mic_always_on": "false",
+        "show_spoken_text": "false",
+        # No model here: the server picks it when the session starts
+        # (services/ai_models.interview_model — one switch, 9 Oct 2026).
+        "model": "",
+    }
+    # THE TEMPLATE'S OWN SETTINGS WIN (fix, 27 Aug 2026). This dict used to be
+    # entirely hardcoded (count mode, no time limit, 5 questions) — a template
+    # configured "Time limit: 15 min" ran unlimited, and the welcome page said
+    # "Duration: No fixed limit". Copy the wizard's timing/format so the CRM
+    # pipeline runs interviews exactly as the template author configured them.
+    if job_id:
+        try:
+            from auth_db import get_job_template  # deferred — avoids cycles
+            tpl = get_job_template(_legacy_db_target(), str(job_id)) or {}
+        except Exception:
+            tpl = {}
+        if tpl:
+            timing = str(tpl.get("timingMode") or tpl.get("timing_mode") or "").strip().lower()
+            if timing in ("count", "time"):
+                cfg["timing_mode"] = timing
+            try:
+                limit = int(tpl.get("timeLimitSec") or tpl.get("time_limit_sec") or 0)
+            except (TypeError, ValueError):
+                limit = 0
+            if limit > 0:
+                cfg["time_limit_sec"] = limit
+            try:
+                nq = int(tpl.get("numQ") or tpl.get("num_q") or 0)
+            except (TypeError, ValueError):
+                nq = 0
+            if nq > 0:
+                cfg["num_q"] = nq
+            if (tpl.get("difficulty") or "").strip():
+                cfg["difficulty"] = str(tpl["difficulty"]).strip()
+            cfg["followup_mode"] = "true" if tpl.get("followupMode") else "false"
+            cfg["mic_always_on"] = "true" if tpl.get("micAlwaysOn") else "false"
+            show_text = bool(tpl.get("showSpokenText") or tpl.get("enableTranscriptInput"))
+            cfg["show_spoken_text"] = "true" if show_text else "false"
+            cfg["enable_transcript_input"] = "true" if show_text else "false"
+    return cfg
+
+
 def schedule_l1_interview(
     db: Session,
     candidate: Candidate,
@@ -411,54 +466,7 @@ def schedule_l1_interview(
         return {"scheduled": False, "session_ref": None, "invite_url": "", "access_key": "",
                 "link_id": None, "job_id": job_id, "error": reason}
 
-    cfg = {
-        "job_id": job_id,
-        "final_skills": [s.lower() for s in skills],
-        "num_q": int(os.getenv("CRM_AI_L1_NUM_QUESTIONS", "5")),
-        "difficulty": os.getenv("CRM_AI_L1_DIFFICULTY", "medium"),
-        "followup_mode": "false",
-        "timing_mode": "count",
-        "time_limit_sec": 0,
-        "mic_always_on": "false",
-        "show_spoken_text": "false",
-        # No model here: the server picks it when the session starts
-        # (services/ai_models.interview_model — one switch, 9 Oct 2026).
-        "model": "",
-    }
-    # THE TEMPLATE'S OWN SETTINGS WIN (fix, 27 Aug 2026). This dict used to be
-    # entirely hardcoded (count mode, no time limit, 5 questions) — a template
-    # configured "Time limit: 15 min" ran unlimited, and the welcome page said
-    # "Duration: No fixed limit". Copy the wizard's timing/format so the CRM
-    # pipeline runs interviews exactly as the template author configured them.
-    if job_id:
-        try:
-            from auth_db import get_job_template  # deferred — avoids cycles
-            tpl = get_job_template(_legacy_db_target(), str(job_id)) or {}
-        except Exception:
-            tpl = {}
-        if tpl:
-            timing = str(tpl.get("timingMode") or tpl.get("timing_mode") or "").strip().lower()
-            if timing in ("count", "time"):
-                cfg["timing_mode"] = timing
-            try:
-                limit = int(tpl.get("timeLimitSec") or tpl.get("time_limit_sec") or 0)
-            except (TypeError, ValueError):
-                limit = 0
-            if limit > 0:
-                cfg["time_limit_sec"] = limit
-            try:
-                nq = int(tpl.get("numQ") or tpl.get("num_q") or 0)
-            except (TypeError, ValueError):
-                nq = 0
-            if nq > 0:
-                cfg["num_q"] = nq
-            if (tpl.get("difficulty") or "").strip():
-                cfg["difficulty"] = str(tpl["difficulty"]).strip()
-            cfg["followup_mode"] = "true" if tpl.get("followupMode") else "false"
-            cfg["mic_always_on"] = "true" if tpl.get("micAlwaysOn") else "false"
-            show_text = bool(tpl.get("showSpokenText") or tpl.get("enableTranscriptInput"))
-            cfg["show_spoken_text"] = "true" if show_text else "false"
-            cfg["enable_transcript_input"] = "true" if show_text else "false"
+    cfg = template_cfg(job_id, skills)
     title = requirement.title if requirement is not None else (opportunity.title if opportunity else "CRM Screening")
     headline = f"{APP_NAME} AI L1 interview — {title}"
     if (extra_notes or "").strip():
@@ -542,7 +550,7 @@ def _rating_from_score(score_0_10) -> int:
 
 
 def _review_link(profile_id: int) -> str:
-    """The Screening Desk AT this candidate, on the "Results to review" task
+    """The RMG Desk AT this candidate, on the "Results to review" task
     (28 Sep 2026) — the report, the verdict and the next button in one place."""
     return f"/admin/?view=crm&p=screening-desk&task=results&focus={profile_id}"
 
@@ -705,7 +713,7 @@ def sync_completed_interview(record: dict) -> bool:
             # AI L1 no longer moves the candidate on its own (a pass used to
             # auto-forward to RMG Review). It reads "In Review" everywhere until
             # RMG / GM select (→ RMG Review), reject (→ closed) or hold it — on
-            # the report page, Applied Candidates or the Screening Desk.
+            # the report page, Applied Candidates or the RMG Desk.
             if link.profile_id and not_attempted:
                 notify_role(
                     db, "RMG",
@@ -891,7 +899,7 @@ def describe_decision_outcome(decision: str | None, profile_id: int | None,
     elif decision == "selected":
         if out["moved"]:
             out["message"] = (f"Moved to {now}. RMG / GM now ask for the L2 or Submit to Sales from "
-                              "Applied Candidates or the Screening Desk.")
+                              "Applied Candidates or the RMG Desk.")
             out["next"] = ["RMG / GM: Request L2 or Submit to Sales"]
         else:
             out["message"] = f"Recorded on the AI interview. The candidate stays at {now}."

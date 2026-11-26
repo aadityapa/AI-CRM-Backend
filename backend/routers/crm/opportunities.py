@@ -175,6 +175,9 @@ def list_opportunities(
     db: Session = Depends(get_crm_db),
     user: CurrentUser = Depends(read_opportunities),
 ):
+    # An employee-only login reads the open roles in My Workspace (26 Nov 2026).
+    from services.employee_scope import refuse_employee_only
+    refuse_employee_only(user)
     # Outer join so an opportunity without a customer row still lists; the
     # join exists for sorting/filtering by customer name.
     stmt = select(Opportunity).outerjoin(Customer, Customer.id == Opportunity.customer_id)

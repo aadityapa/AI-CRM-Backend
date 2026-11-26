@@ -55,6 +55,9 @@ class Employee(Base, TimestampMixin):
     present_address = sa.Column(JSONB, nullable=True)   # {line1,line2,city,state,postal_code,country,phone?}
     permanent_address = sa.Column(JSONB, nullable=True)
     work_location = sa.Column(sa.String(120), nullable=True)
+    #: Where the person is based (home office / city they report to) — beside
+    #: the work location, which is the customer site (0163, 26 Nov 2026).
+    based_location = sa.Column(sa.String(120), nullable=True)
     role_title = sa.Column(sa.String(120), nullable=True)
     skills = sa.Column(JSONB, nullable=True)            # list of skill names
     experience_years = sa.Column(sa.Numeric(4, 1), nullable=True)

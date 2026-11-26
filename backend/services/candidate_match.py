@@ -83,6 +83,41 @@ RECENT_REJECTION_DAYS = 365
 ATS_POOL_MIN = 50.0       # a resume the ATS rated at least this well puts its owner in the pool
 _POOL_CAP = 800     # candidates considered
 _RESULT_CAP = 50    # suggestions returned
+
+#: What earlier interviews WITH US say (24 Nov 2026, "more accurate for the
+#: position"): a technical round cleared earns a bonus, a recent technical
+#: "No Hire" costs points — both after normalisation, both named in the card.
+INTERVIEW_PASS_BONUS = 5.0
+INTERVIEW_FAIL_PENALTY = 5.0
+INTERVIEW_FAIL_DAYS = 180
+_PASS_RESULTS = ("Strong Hire", "Hire", "Leaning Hire")
+_TECH_ROUNDS = {"L1_Interview": "Technical L1", "L2_F2F": "Technical L2",
+                "L3_Interview": "Technical L3", "L4_Interview": "Technical L4"}
+_RESULT_RANK = {"Strong Hire": 4, "Hire": 3, "Leaning Hire": 2, "Leaning No": 1, "No Hire": 0}
+
+
+def interview_signal(events: list[tuple], ai_scores: list[float], today: date) -> dict:
+    """PURE. `events` = (kind, result, feedback, when date|None) of HELD technical
+    rounds; `ai_scores` = finished AI L1 scores. Returns the best round, the best
+    AI score and whether a technical "No Hire" happened in the last
+    `INTERVIEW_FAIL_DAYS`."""
+    best = None
+    recent_fail = None
+    for kind, result, feedback, when in events:
+        r = (result or "").strip()
+        if r not in _RESULT_RANK:
+            continue
+        if best is None or _RESULT_RANK[r] > _RESULT_RANK[best["result"]]:
+            best = {"round": _TECH_ROUNDS.get(kind, kind), "result": r,
+                    "feedback": (feedback or "").strip()[:220] or None,
+                    "when": when.isoformat() if when else None}
+        if r == "No Hire" and when is not None and 0 <= (today - when).days <= INTERVIEW_FAIL_DAYS:
+            if recent_fail is None or when > date.fromisoformat(recent_fail["when"]):
+                recent_fail = {"round": _TECH_ROUNDS.get(kind, kind), "when": when.isoformat(),
+                               "feedback": (feedback or "").strip()[:220] or None}
+    ai_best = max(ai_scores) if ai_scores else None
+    passed = bool(best and best["result"] in _PASS_RESULTS) or (ai_best is not None and ai_best >= 70)
+    return {"best_round": best, "best_ai_score": ai_best, "passed": passed, "recent_fail": recent_fail}
 _JD_TERMS_SHOWN = 6
 
 
@@ -360,6 +395,28 @@ def suggest_candidates(db: Session, opp: Opportunity, basis: dict | None = None)
         history.setdefault(prof.candidate_id, []).append((prof, opp_row, customer_name))
         profiles.append(prof)
     ai_by_profile = latest_ai_interviews(db, profiles) if profiles else {}
+    # Technical rounds held with us, per candidate (ONE query, best-effort).
+    tech_events: dict[int, list[tuple]] = {}
+    try:
+        from models import InterviewEvent
+        from services.interview_rounds import NOT_HELD_STATUSES
+        prof_cand = {p.id: p.candidate_id for p in profiles}
+        if prof_cand:
+            with db.begin_nested():
+                for pid, kind, result, feedback, when, created, status in db.execute(
+                    select(InterviewEvent.profile_id, InterviewEvent.kind, InterviewEvent.result,
+                           InterviewEvent.feedback, InterviewEvent.scheduled_at, InterviewEvent.created_at,
+                           InterviewEvent.status)
+                    .where(InterviewEvent.profile_id.in_(list(prof_cand)),
+                           InterviewEvent.kind.in_(list(_TECH_ROUNDS)))
+                ):
+                    if (status or "") in NOT_HELD_STATUSES:
+                        continue
+                    cid = prof_cand.get(pid)
+                    if cid is not None:
+                        tech_events.setdefault(cid, []).append((kind, result, feedback, _as_date(when or created)))
+    except Exception:  # noqa: BLE001 — extra evidence, never a reason to fail the tab
+        tech_events = {}
     req_opp: dict[int, int] = {}
     if ats_by_requirement:
         for rid, oid in db.execute(
@@ -545,7 +602,25 @@ def suggest_candidates(db: Session, opp: Opportunity, basis: dict | None = None)
             months = max(1, round(age / 30))
             gaps.insert(0, {"area": "History",
                             "detail": f"Rejected at this customer {months} month(s) ago ({title}) — −{penalty:g} pts"})
-        score = max(0.0, score - penalty)
+        ai_scores = [float(h["ai_score"]) for h in hist_out if h.get("ai_score") is not None]
+        signal = interview_signal(tech_events.get(c.id, []), ai_scores, today)
+        bonus = 0.0
+        if signal["passed"]:
+            bonus = INTERVIEW_PASS_BONUS
+            best = signal["best_round"]
+            if best and best["result"] in _PASS_RESULTS:
+                strengths.insert(0, {"area": "Interviews",
+                                     "detail": f"Cleared {best['round']} with us ({best['result']}) — +{bonus:g} pts"})
+            else:
+                strengths.insert(0, {"area": "Interviews",
+                                     "detail": f"AI L1 {signal['best_ai_score']:.0f}% with us — +{bonus:g} pts"})
+        if signal["recent_fail"]:
+            fail = signal["recent_fail"]
+            penalty += INTERVIEW_FAIL_PENALTY
+            gaps.insert(0, {"area": "Interviews",
+                            "detail": f"{fail['round']} No Hire on {fail['when']} — −{INTERVIEW_FAIL_PENALTY:g} pts"
+                                      + (f" · “{fail['feedback'][:120]}”" if fail.get("feedback") else "")})
+        score = max(0.0, score + bonus - penalty)
         if score <= 0:
             continue
 
@@ -577,6 +652,11 @@ def suggest_candidates(db: Session, opp: Opportunity, basis: dict | None = None)
             # Kept for older callers: the strengths as plain lines.
             "reasons": [s["detail"] for s in strengths],
             "engaged": engaged,
+            "in_process": sum(1 for h in hist_out if h["outcome"] == "in_progress"),
+            "interview_signal": signal,
+            "last_working_day": c.last_working_day.isoformat() if c.last_working_day else None,
+            "serving_notice": bool(c.resignation_status),
+            "added_at": _iso(c.created_at),
             "applications_count": len(rows),
             "history": hist_out,
             "last_application": {

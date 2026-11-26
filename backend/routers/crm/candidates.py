@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from pydantic import BaseModel, Field
 
-from crm_deps import CurrentUser, PageParams, any_crm_role, gated_create, gated_write, get_crm_db, page_params, role_required
+from crm_deps import CurrentUser, PageParams, staff_crm_role, gated_create, gated_read, gated_write, get_crm_db, page_params, role_required, screener_or
 from models import (
     Candidate, CandidateEducation, CandidateExperience, CandidateSkill,
     Requirement, RequirementActivityLog, RequirementStatus, Resume, Skill,
@@ -56,7 +56,7 @@ def list_candidates(pp: PageParams = Depends(page_params),
                     created_from: date | None = None,
                     created_to: date | None = None,
                     db: Session = Depends(get_crm_db),
-                    user: CurrentUser = Depends(any_crm_role)):
+                    user: CurrentUser = Depends(staff_crm_role)):
     stmt = select(Candidate)
     # TA + date filters (11 Sep 2026, user request). created_by_id takes one
     # id or a CSV — the dropdown merges duplicate user accounts by name.
@@ -113,7 +113,7 @@ CANDIDATE_MAIL_EVENTS: dict[str, str] = {
 # NOTE: literal route — MUST stay above GET /{candidate_id}.
 @router.get("/email-tags")
 def email_tags(db: Session = Depends(get_crm_db),
-               user: CurrentUser = Depends(any_crm_role)):
+               user: CurrentUser = Depends(staff_crm_role)):
     """Distinct event tags on the candidate mailbox, with counts — the Tags
     rail of the Emails tab (27 Aug 2026 redesign)."""
     from sqlalchemy import func as sa_func
@@ -169,7 +169,7 @@ def email_conversations(pp: PageParams = Depends(page_params),
                         folder: str | None = None,
                         event: str | None = None,
                         db: Session = Depends(get_crm_db),
-                        user: CurrentUser = Depends(any_crm_role)):
+                        user: CurrentUser = Depends(staff_crm_role)):
     """The Emails tab (Aug 2026): every email in a candidate's story, newest
     first, grouped like a mailbox.
 
@@ -305,7 +305,7 @@ def email_threads(pp: PageParams = Depends(page_params),
                   event: str | None = None,
                   sort: str = "date",
                   db: Session = Depends(get_crm_db),
-                  user: CurrentUser = Depends(any_crm_role)):
+                  user: CurrentUser = Depends(staff_crm_role)):
     """ONE ROW PER CONVERSATION (3 Sep 2026, user report: "all candidate
     emails mixed with each other").
 
@@ -435,7 +435,7 @@ def check_duplicates(
     email: str | None = None,
     name: str | None = None,
     db: Session = Depends(get_crm_db),
-    user: CurrentUser = Depends(any_crm_role),
+    user: CurrentUser = Depends(staff_crm_role),
 ):
     """Possible duplicates BEFORE a candidate is created — a warning, not a wall.
 
@@ -545,9 +545,40 @@ def create_candidate(payload: CandidateCreate,
     return envelope(data=candidate_to_dict(candidate), message="Candidate created")
 
 
+#: Interview readiness (24 Nov 2026) — who we interviewed and what to do next.
+readiness_read = screener_or(gated_read("candidates", "TA", "RMG", "Sales", "Sales_Head", "HR"))
+
+
+@router.get("/readiness")
+def candidate_readiness(q: str | None = None, skill: str | None = None, verdict: str | None = None,
+                        ai_min: float | None = None, comm_min: float | None = None,
+                        technical: str | None = None, customer: str | None = None,
+                        interviewed_days: int | None = None, exp_min: float | None = None,
+                        exp_max: float | None = None, location: str | None = None,
+                        notice: str | None = None, ctc_max: float | None = None,
+                        sort: str = "best", page: int = 1, limit: int = 25,
+                        db: Session = Depends(get_crm_db), user: CurrentUser = Depends(readiness_read)):
+    """Every candidate interviewed with us (AI L1 / technical / customer / HR
+    rounds), their scores and feedback, and ONE readiness word — read from the
+    existing records, nothing stored. See services/candidate_readiness."""
+    from services import candidate_readiness as rd
+
+    f = rd.ReadinessFilters(
+        q=(q or "").strip() or None, skill=(skill or "").strip() or None, verdict=verdict or None,
+        ai_min=ai_min, comm_min=comm_min, technical=technical or None, customer=customer or None,
+        interviewed_days=interviewed_days, exp_min=exp_min, exp_max=exp_max,
+        location=(location or "").strip() or None, notice=notice or None, ctc_max_lakh=ctc_max,
+        sort=sort or "best", page=page, limit=limit)
+    problem = rd.validate(f)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    rows, meta = rd.readiness(db, f)
+    return envelope(data=rows, meta=meta)
+
+
 @router.get("/creators")
 def candidate_creator_options(db: Session = Depends(get_crm_db),
-                              user: CurrentUser = Depends(any_crm_role)):
+                              user: CurrentUser = Depends(staff_crm_role)):
     """Who has added candidates — the Candidates tab "Added by" filter.
     Merged by NAME (one person can own two user accounts), ids as CSV."""
     rows = db.execute(
@@ -569,7 +600,7 @@ def candidate_creator_options(db: Session = Depends(get_crm_db),
 @router.get("/{candidate_id}")
 def get_candidate(candidate_id: int,
                   db: Session = Depends(get_crm_db),
-                  user: CurrentUser = Depends(any_crm_role)):
+                  user: CurrentUser = Depends(staff_crm_role)):
     candidate = get_candidate_or_404(db, candidate_id)
     return envelope(data=candidate_detail(db, candidate))
 
@@ -577,7 +608,7 @@ def get_candidate(candidate_id: int,
 @router.get("/{candidate_id}/emails")
 def candidate_emails(candidate_id: int,
                      db: Session = Depends(get_crm_db),
-                     user: CurrentUser = Depends(any_crm_role)):
+                     user: CurrentUser = Depends(staff_crm_role)):
     """Every email the system sent TO this candidate (Aug 2026).
 
     Sourced from the durable email outbox, so it covers interview invites,

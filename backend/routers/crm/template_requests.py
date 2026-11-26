@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, PageParams, any_crm_role, get_crm_db, page_params, gated_read, gated_write
+from crm_deps import CurrentUser, PageParams, staff_crm_role, get_crm_db, page_params, gated_read, gated_write
 from models import (
     Customer,
     Opportunity,
@@ -264,7 +264,7 @@ def list_requests(
     opportunity_id: int | None = None,
     p: PageParams = Depends(page_params),
     db: Session = Depends(get_crm_db),
-    user: CurrentUser = Depends(any_crm_role),
+    user: CurrentUser = Depends(staff_crm_role),
 ):
     stmt = select(TemplateRequest)
     if status:
@@ -292,7 +292,7 @@ def list_requests(
 def get_request(
     tr_id: int,
     db: Session = Depends(get_crm_db),
-    user: CurrentUser = Depends(any_crm_role),
+    user: CurrentUser = Depends(staff_crm_role),
 ):
     return envelope(_serialize(db, _get_or_404(db, tr_id)), message="Template request fetched")
 

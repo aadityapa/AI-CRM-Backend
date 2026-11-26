@@ -9,7 +9,9 @@
   POST   /api/candidates/{id}/multi-apply                   apply to several positions at once
 
 Multi-apply and the AI review are TA's (user decision: "TA only"; Admin/CEO
-implicit). Every application goes through `create_profile_core`, the Apply
+implicit) — and since 24 Nov 2026 RMG / GM's too (user ask: "RMG can apply
+directly to any position from the Talent Pool"; `APPLY_GATE`). Reading the
+matching positions admits a screener (GM) through `screener_or`. Every application goes through `create_profile_core`, the Apply
 button's own path, so the sourcing, duplicate and ATS rules are the same.
 """
 from __future__ import annotations
@@ -18,7 +20,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, get_crm_db, gated_read, role_required
+from crm_deps import CurrentUser, get_crm_db, get_current_user, gated_read, role_required, screener_or
 from models import Requirement
 from schemas.candidate_profiles import ProfileCreate
 from schemas.common import envelope
@@ -30,6 +32,18 @@ router = APIRouter(prefix="/api/candidates", tags=["CRM: Resume library"])
 read_gate = gated_read("candidates", "TA", "RMG", "Sales", "Sales_Head", "HR")
 write_gate = role_required("TA", "RMG", "Sales", "Sales_Head", "HR")
 ta_gate = role_required("TA")
+fit_read_gate = screener_or(read_gate)
+
+
+def APPLY_GATE(user: CurrentUser = Depends(get_current_user),
+               db: Session = Depends(get_crm_db)) -> CurrentUser:
+    """TA or RMG by role, Admin / CEO, or whoever screens as RMG (the GM)."""
+    if user.is_admin or {"TA", "RMG"} & set(user.roles or ()):
+        return user
+    from services.action_permissions import screens_as_rmg
+    if screens_as_rmg(db, user):
+        return user
+    raise HTTPException(status_code=403, detail="Only TA, RMG / GM or Admin can apply candidates from here")
 
 #: Positions one multi-apply may cover.
 MAX_APPLY = 15
@@ -104,7 +118,7 @@ def delete_version(candidate_id: int, resume_id: int,
 
 @router.get("/{candidate_id}/matching-positions")
 def matching_positions(candidate_id: int, db: Session = Depends(get_crm_db),
-                       user: CurrentUser = Depends(read_gate)):
+                       user: CurrentUser = Depends(fit_read_gate)):
     cand = get_candidate_or_404(db, candidate_id)
     data = lib.matching_positions(db, cand)
     db.commit()  # the library sync + cached resume text
@@ -113,7 +127,7 @@ def matching_positions(candidate_id: int, db: Session = Depends(get_crm_db),
 
 @router.post("/{candidate_id}/matching-positions/{requirement_id}/ai-review")
 def ai_review(candidate_id: int, requirement_id: int, body: AiReviewIn,
-              db: Session = Depends(get_crm_db), user: CurrentUser = Depends(ta_gate)):
+              db: Session = Depends(get_crm_db), user: CurrentUser = Depends(APPLY_GATE)):
     cand = get_candidate_or_404(db, candidate_id)
     req = db.get(Requirement, requirement_id)
     if req is None:
@@ -127,7 +141,7 @@ def ai_review(candidate_id: int, requirement_id: int, body: AiReviewIn,
 
 @router.post("/{candidate_id}/multi-apply")
 def multi_apply(candidate_id: int, body: MultiApplyIn,
-                db: Session = Depends(get_crm_db), user: CurrentUser = Depends(ta_gate)):
+                db: Session = Depends(get_crm_db), user: CurrentUser = Depends(APPLY_GATE)):
     """Apply the candidate to several positions, each with the resume TA chose.
     Each position stands alone: one refusal (already applied, not open) never
     blocks the others."""

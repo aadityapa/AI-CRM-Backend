@@ -43,11 +43,125 @@ def _n(v):
     return v if v is not None else ""
 
 
-def build_revenue_workbook(report: dict, placements: dict | None = None) -> bytes:
+MONEY2 = '#,##0.00;[Red]-#,##0.00'
+DAYS = '0.##'
+DATE = 'DD-MM-YYYY'
+GROUP_FILL = PatternFill("solid", fgColor="DBEAFE")
+TOTAL_FILL = PatternFill("solid", fgColor="F1F5F9")
+GRAND_FILL = PatternFill("solid", fgColor="1E3A8A")
+RECEIVED_FONT = Font(bold=True, color="047857")
+NOT_RECEIVED_FONT = Font(bold=True, color="B91C1C")
+
+
+def tracker_sheet(wb: Workbook, tracker: dict, index: int | None = None):
+    """Finance's invoice tracker (24 Nov 2026) — the same columns, order and
+    figures as the Revenue page's table: a customer heading, one row per invoice,
+    the customer's total, then the grand total."""
+    from datetime import date as _date
+
+    from services.revenue_invoice_tracker import COLUMNS, DAY_KEYS, MONEY_KEYS, RECEIVED, TOTAL_KEYS
+
+    ws = wb.create_sheet("Invoice tracker", index) if index is not None else wb.create_sheet("Invoice tracker")
+    keys = [k for k, _ in COLUMNS]
+    ncol = len(keys)
+    ws.append([f"Invoice tracker — {tracker.get('label', '')}"])
+    ws.cell(row=1, column=1).font = Font(bold=True, size=13, color="1E3A8A")
+    ws.append([label for _, label in COLUMNS])
+    for cell in ws[2]:
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(vertical="center", horizontal="center", wrap_text=True)
+    ws.row_dimensions[2].height = 32
+
+    def _value(key, row):
+        v = row.get(key)
+        if key in ("invoice_date", "received_date") and v:
+            try:
+                return _date.fromisoformat(v)
+            except ValueError:
+                return v
+        if key == "billing_month_label" and row.get("period_label"):
+            return f"{v} ({row['period_label']})"
+        if key == "resource" and row.get("part"):
+            return f"{v} — part {row['part']}"
+        return v if v is not None else ""
+
+    def _total(t: dict, key: str):
+        if key not in TOTAL_KEYS:
+            return ""
+        if key == "expected_revenue" and not t.get(key):
+            return ""            # only manual invoices — nothing expected to add up
+        return t.get(key, "")
+
+    def _formats(r: int):
+        for i, key in enumerate(keys, start=1):
+            cell = ws.cell(row=r, column=i)
+            if key in MONEY_KEYS:
+                cell.number_format = MONEY2
+            elif key in DAY_KEYS:
+                cell.number_format = DAYS
+            elif key in ("invoice_date", "received_date"):
+                cell.number_format = DATE
+
+    for group in tracker.get("groups") or []:
+        ws.append([group.get("customer") or "—"] + [""] * (ncol - 1))
+        r = ws.max_row
+        for i in range(1, ncol + 1):
+            ws.cell(row=r, column=i).fill = GROUP_FILL
+        ws.cell(row=r, column=1).font = Font(bold=True, color="1E3A8A")
+        for row in group["rows"]:
+            ws.append([_value(k, row) for k in keys])
+            r = ws.max_row
+            _formats(r)
+            status = ws.cell(row=r, column=keys.index("payment_status") + 1)
+            status.font = RECEIVED_FONT if row.get("payment_status") == RECEIVED else NOT_RECEIVED_FONT
+        t = group.get("totals") or {}
+        n = t.get("invoices", 0)
+        ws.append([f"Total — {group.get('customer') or ''} ({n} invoice{'' if n == 1 else 's'})"]
+                  + [_total(t, k) for k in keys[1:]])
+        r = ws.max_row
+        _formats(r)
+        for i in range(1, ncol + 1):
+            ws.cell(row=r, column=i).fill = TOTAL_FILL
+            ws.cell(row=r, column=i).font = Font(bold=True)
+    t = tracker.get("totals") or {}
+    ws.append([f"Grand total ({t.get('invoices', 0)} invoices · {t.get('received', 0)} received · "
+               f"{t.get('not_received', 0)} not received)"]
+              + [_total(t, k) for k in keys[1:]])
+    r = ws.max_row
+    _formats(r)
+    for i in range(1, ncol + 1):
+        ws.cell(row=r, column=i).fill = GRAND_FILL
+        ws.cell(row=r, column=i).font = Font(bold=True, color="FFFFFF")
+
+    widths = {"resource": 28, "billing_month_label": 16, "invoice_number": 20, "payment_status": 14,
+              "invoice_date": 13, "received_date": 13}
+    for i, key in enumerate(keys, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = widths.get(
+            key, 10 if key in DAY_KEYS else 15)
+    ws.freeze_panes = "B3"
+    return ws
+
+
+def build_tracker_workbook(tracker: dict) -> bytes:
+    """The invoice tracker alone — the table's own Excel button."""
+    wb = Workbook()
+    wb.remove(wb.active)
+    tracker_sheet(wb, tracker)
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def build_revenue_workbook(report: dict, placements: dict | None = None,
+                           tracker: dict | None = None) -> bytes:
     h, t, m, c, f, a = (report["headline"], report["targets"], report["margin"], report["collections"],
                         report["forecast"], report["ageing"])
     wb = Workbook()
     wb.remove(wb.active)
+    if tracker is not None:
+        # 24 Nov 2026: the Excel pack opens on Finance's invoice tracker.
+        tracker_sheet(wb, tracker)
 
     summary = [
         ["Period", report["label"]],

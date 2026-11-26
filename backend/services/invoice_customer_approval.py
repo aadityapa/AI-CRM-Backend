@@ -64,10 +64,17 @@ def may_see_irn(user) -> bool:
     return _has(user, IRN_ROLES + ADMIN_ROLES)
 
 
-def may_view_einvoice(user) -> bool:
+def may_view_einvoice(user, db=None) -> bool:
     """Finance + every Sales rung + Admin / CEO — read the IRN and open the
-    e-invoice. Recording / correcting it stays `may_see_irn` (Finance)."""
-    return _has(user, EINVOICE_VIEW_ROLES + ADMIN_ROLES)
+    e-invoice. Recording / correcting it stays `may_see_irn` (Finance).
+    25 Nov 2026: with `db`, a role granted the "E-invoices" page in Access
+    Control passes too."""
+    if _has(user, EINVOICE_VIEW_ROLES + ADMIN_ROLES):
+        return True
+    if db is None:
+        return False
+    from crm_deps import page_granted
+    return page_granted(db, user, "e-invoices")
 
 
 def is_approved(invoice: Invoice) -> bool:

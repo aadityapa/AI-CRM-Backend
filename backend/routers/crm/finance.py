@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from crm_deps import (
     CurrentUser, PageParams, gated_read, gated_write, gated_write_action,
-    get_crm_db, page_params, role_required,
+    get_crm_db, get_current_user, page_params, role_required,
 )
 from models import (
     Customer,
@@ -68,6 +68,7 @@ from services.finance import (
     consume_po_for_invoice,
     ensure_po_covers,
     ensure_unique_invoice_number,
+    normalize_invoice_number,
     ensure_unique_po_number,
     fetch_po_activity_log,
     get_invoice_or_404,
@@ -701,7 +702,7 @@ def create_invoice(body: InvoiceCreate, db: Session = Depends(get_crm_db),
 
     invoice_number = (body.invoice_number or "").strip() or next_sequence_number(
         db, Invoice, Invoice.invoice_number, "INV")
-    ensure_unique_invoice_number(db, invoice_number)
+    invoice_number = ensure_unique_invoice_number(db, invoice_number)
 
     # Line items: amounts are always computed server-side as qty x rate.
     # sub_total precedence: explicit body.sub_total, else the sum of line amounts.
@@ -829,7 +830,7 @@ def list_invoices(payment_status: str | None = None, project_id: int | None = No
     if einvoice is not None:
         # 21 Oct 2026: the Invoices ▸ E-invoice tab (true) = every tax invoice
         # with its IRN in; false = approved by the customer, IRN still to add.
-        if einvoice and not invoice_approval.may_view_einvoice(user):
+        if einvoice and not invoice_approval.may_view_einvoice(user, db):
             raise HTTPException(status_code=403, detail="Only Finance and Sales open the e-invoices.")
         stmt = stmt.where(Invoice.kind == InvoiceKind.TAX.value,
                           Invoice.irn_number.isnot(None) if einvoice
@@ -849,7 +850,7 @@ def list_invoices(payment_status: str | None = None, project_id: int | None = No
         stmt = stmt.order_by(Invoice.id.desc())
     items, meta = paginate(db, stmt, pp.page, pp.limit)
     rows = [serialize_invoice(inv) for inv in items]
-    see_irn = invoice_approval.may_view_einvoice(user)
+    see_irn = invoice_approval.may_view_einvoice(user, db)
     # Customer on every LIST row (14 Sep 2026): the Projects hub groups the
     # tab by customer. One batched query for the page — via the PO when the
     # invoice has one (the billed party), else the project's customer.
@@ -1032,12 +1033,106 @@ def _invoice_common_filters(stmt, *, project_id=None, customer_id=None, po_id=No
     return stmt
 
 
-# Literal BEFORE the parametric sibling — otherwise 'next-number' binds as invoice_id.
+#: The approvals that make someone part of the timesheet → tax invoice chain.
+PENDING_ACTIONS = ("timesheet.approve", "timesheet.generate_invoice", "invoice.convert_proforma")
+
+
+def PENDING_READ(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_crm_db)) -> CurrentUser:
+    """Invoices ▸ Pending (26 Nov 2026): whoever reads the Invoices list, plus
+    whoever acts on the chain — the GM approves sheets / raises Proformas, and
+    may hold no Invoices grant — or reads Timesheets by page grant."""
+    try:
+        return INV_READ(user, db)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        from crm_deps import page_granted
+        from services.action_permissions import user_may
+        from services.employee_scope import refuse_employee_only
+        refuse_employee_only(user)
+        if any(user_may(db, user, a) for a in PENDING_ACTIONS) or page_granted(db, user, ("timesheets",)):
+            return user
+        raise
+
+
+def _pending_filters(stage, customer_id, branch_id, project_id, employee_id, owner_id, month, search,
+                     waiting_min, sort, page, limit):
+    from services import pending_billing as pb
+    from services.search_terms import clean_search
+    try:
+        stages = pb.parse_stages(stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return pb.PendingFilters(stage=stages, customer_id=customer_id, branch_id=branch_id, project_id=project_id,
+                             employee_id=employee_id, owner_id=owner_id, month=month or None,
+                             search=clean_search(search) or None, waiting_min=waiting_min,
+                             sort=sort or "waiting", page=page, limit=limit)
+
+
+# Literal BEFORE the parametric sibling — otherwise 'pending-work' binds as invoice_id.
+@router.get("/invoices/pending-work")
+def invoices_pending_work(
+    stage: str | None = None, customer_id: int | None = None, branch_id: int | None = None,
+    project_id: int | None = None, employee_id: int | None = None, owner_id: int | None = None,
+    month: str | None = None, search: str | None = None, waiting_min: int | None = None,
+    sort: str = "waiting", page: int = 1, limit: int = 25, format: str | None = None,
+    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(PENDING_READ),
+):
+    """Every timesheet / Proforma that has not yet become a tax invoice, at the
+    step it is stuck on (services/pending_billing.py). `format=csv` = every
+    filtered row."""
+    from fastapi.responses import Response
+
+    from services import pending_billing as pb
+    from services.action_permissions import user_may
+    from services.billing_rules import data_start_meta
+
+    f = _pending_filters(stage, customer_id, branch_id, project_id, employee_id, owner_id, month, search,
+                         waiting_min, sort, page, limit)
+    try:
+        out = pb.pending_billing(db, f, export=(format == "csv"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if format == "csv":
+        return Response(pb.to_csv(out["rows"]), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="pending-billing.csv"'})
+    meta = out["meta"]
+    meta["data_start"] = data_start_meta()
+    meta["can"] = {
+        "approve": bool(user.is_admin or user_may(db, user, "timesheet.approve")),
+        "raise": bool(user.is_admin or user_may(db, user, "timesheet.generate_invoice")),
+        "convert": bool(user.is_admin or user_may(db, user, "invoice.convert_proforma")),
+    }
+    return envelope(out["rows"], meta=meta)
+
+
 @router.get("/invoices/next-number")
 def next_invoice_number(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(INV_READ)):
     """The number the next generated invoice would get (INV-YYYY-NNN) — shown
     prefilled in the Generate dialog so the reviewer can keep or change it."""
     return envelope({"invoice_number": next_sequence_number(db, Invoice, Invoice.invoice_number, "INV")})
+
+
+@router.get("/invoices/number-check")
+def invoice_number_check(number: str = "", exclude_id: int | None = None,
+                         db: Session = Depends(get_crm_db), user: CurrentUser = Depends(INV_READ)):
+    """Is this invoice number free? (26 Nov 2026) — the Generate / change
+    dialogs ask while the number is typed, so a taken number is caught before
+    Generate is pressed. The same rule (`ensure_unique_invoice_number`) still
+    decides on save. Declared before `/invoices/{invoice_id}`."""
+    from services.finance import invoice_number_owner, find_invoice_number
+
+    normalized = normalize_invoice_number(number)
+    holder = find_invoice_number(db, normalized, exclude_id=exclude_id) if normalized else None
+    return envelope({
+        "number": normalized,
+        "available": bool(normalized) and holder is None,
+        "taken_by": None if holder is None else {
+            "id": holder.id, "invoice_number": holder.invoice_number,
+            "kind": "Proforma" if holder.is_proforma else "Tax",
+            "words": invoice_number_owner(db, holder),
+        },
+    })
 
 
 @router.get("/invoices/{invoice_id}")
@@ -1084,6 +1179,10 @@ def _with_approval(db: Session, invoice: Invoice, user, data: dict) -> dict:
     may_settle = bool(user is not None and (getattr(user, "is_admin", False) or "Finance" in (user.roles or set())))
     data["can_settle"] = may_settle and invoice_settlement.settle_block(invoice) is None
     data["can_undo_settlement"] = may_settle and data["settlement"] is not None
+    # Amounts typed by Admin / CEO (0159) — shown to everyone, changed by Admin / CEO.
+    from services import invoice_amounts
+    data["amount_correction"] = invoice_amounts.payload(invoice)
+    data["can_correct_amounts"] = bool(user is not None and getattr(user, "is_admin", False))
     # Step 4 (20 Nov 2026): Admin / CEO final approval once everything is done.
     from services import invoice_closure
     if (getattr(invoice, "kind", None) or "Tax") != "Proforma":
@@ -1098,7 +1197,27 @@ def _with_approval(db: Session, invoice: Invoice, user, data: dict) -> dict:
     # invoice is" on the invoice page header).
     data.update({k: v for k, v in (invoice_facets(db, [invoice]).get(invoice.id) or {}).items()
                  if k not in data or data.get(k) is None})
+    data.update(download_names(invoice, data.get("employee")))
     return data
+
+
+def download_names(invoice, facet_employee: str | None = None) -> dict:
+    """The file names every download of this invoice uses (24 Nov 2026, user
+    ask: the on-screen "Tax Invoice (PDF)" read `TaxInvoice_<no>` while Word
+    read `<Employee>_<no>`). Same rule as the server PDF / Word: the employee
+    on the first line, else the timesheet's employee."""
+    from services import tax_invoice as ti
+
+    lines = sorted(list(getattr(invoice, "lines", None) or []),
+                   key=lambda ln: (getattr(ln, "s_no", None) or 0, getattr(ln, "id", None) or 0))
+    emp = ti.employee_from_line_description(getattr(lines[0], "description", None)) if lines else ""
+    emp = emp or (facet_employee or "")
+    no = (getattr(invoice, "invoice_number", None) or "").strip()
+    proforma = (getattr(invoice, "kind", None) or "Tax") == "Proforma"
+    return {
+        "file_stem": ti.file_stem(emp, no, proforma=proforma),
+        "einvoice_file_stem": ti.file_stem(emp, no, einvoice=True),
+    }
 
 
 class CustomerApprovalIn(BaseModel):
@@ -1368,10 +1487,9 @@ def update_invoice(invoice_id: int, body: InvoiceUpdate, db: Session = Depends(g
             "Generated invoices are changed through a change request (Edit → give a reason) so the "
             "change is approved and kept in the invoice history"))
     if "invoice_number" in data and data["invoice_number"] is not None:
-        new_no = str(data["invoice_number"]).strip()
+        new_no = normalize_invoice_number(data["invoice_number"])
         if new_no and new_no != invoice.invoice_number:
-            ensure_unique_invoice_number(db, new_no)
-            invoice.invoice_number = new_no
+            invoice.invoice_number = ensure_unique_invoice_number(db, new_no, exclude_id=invoice.id)
     # Prefer model_fields_set so an explicit null/blank clear is never dropped.
     if "buyer_state_code" in body.model_fields_set or "buyer_state_code" in data:
         invoice.buyer_state_code = normalize_buyer_state_code_input(
@@ -1820,6 +1938,71 @@ def undo_invoice_settlement(invoice_id: int, body: SettleIn, db: Session = Depen
     db.refresh(invoice)
     return envelope(_with_approval(db, invoice, user, serialize_invoice(invoice, detail=True, db=db)),
                     f"Settlement undone — {float(adj):,.2f} is open on {invoice.invoice_number} again")
+
+
+class AmountsIn(BaseModel):
+    """Admin / CEO type an invoice's amounts by hand (24 Nov 2026, 0159)."""
+    sub_total: Decimal = Field(gt=0)
+    cgst: Decimal = Field(default=Decimal("0"), ge=0)
+    sgst: Decimal = Field(default=Decimal("0"), ge=0)
+    igst: Decimal = Field(default=Decimal("0"), ge=0)
+    round_off: Decimal | None = None
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class AmountsUndoIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.put("/invoices/{invoice_id}/amounts")
+def correct_invoice_amounts(invoice_id: int, body: AmountsIn, request: Request,
+                            db: Session = Depends(get_crm_db),
+                            user: CurrentUser = Depends(role_required())):
+    """Set the invoice's amounts to the figures of the invoice that was issued
+    (sub-total · CGST / SGST / IGST · round-off). Admin / CEO only, by role —
+    never template-widenable. Logged in the change history + Activity Log."""
+    from services import invoice_amounts
+
+    invoice = get_invoice_or_404(db, invoice_id)
+    try:
+        res = invoice_amounts.correct_amounts(
+            db, invoice, sub_total=body.sub_total, cgst=body.cgst, sgst=body.sgst, igst=body.igst,
+            round_off=body.round_off, reason=body.reason, user=user)
+    except invoice_amounts.AmountsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except invoice_amounts.AmountsConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    db.commit()
+    db.refresh(invoice)
+    msg = (f"{invoice.invoice_number}: total ₹{res['before']['grand_total'] or 0:,.2f} → "
+           f"₹{float(invoice.grand_total):,.2f}")
+    if res["excess_received"]:
+        msg += f" · ₹{res['excess_received']:,.2f} more was received than the new total"
+    origin = str(request.base_url).rstrip("/") if request else ""
+    return envelope(_with_approval(db, invoice, user,
+                                   serialize_invoice(invoice, detail=True, db=db, share_base_url=origin)), msg)
+
+
+@router.post("/invoices/{invoice_id}/amounts/undo")
+def undo_invoice_amounts(invoice_id: int, body: AmountsUndoIn, request: Request,
+                         db: Session = Depends(get_crm_db),
+                         user: CurrentUser = Depends(role_required())):
+    """Put back the amounts from before the hand correction. Admin / CEO only."""
+    from services import invoice_amounts
+
+    invoice = get_invoice_or_404(db, invoice_id)
+    try:
+        invoice_amounts.undo_correction(db, invoice, reason=body.reason, user=user)
+    except invoice_amounts.AmountsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except invoice_amounts.AmountsConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    db.commit()
+    db.refresh(invoice)
+    origin = str(request.base_url).rstrip("/") if request else ""
+    return envelope(_with_approval(db, invoice, user,
+                                   serialize_invoice(invoice, detail=True, db=db, share_base_url=origin)),
+                    f"{invoice.invoice_number}: amounts put back — total ₹{float(invoice.grand_total):,.2f}")
 
 
 @router.get("/tds")

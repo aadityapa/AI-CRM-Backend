@@ -395,5 +395,5 @@ def test_wiring():
     cols = {c.name for c in Candidate.__table__.columns}
     assert {name for name, _ in mod._CANDIDATE_COLUMNS} <= cols
     # the sourcing mails are the only ones refused for an opted-out candidate
-    assert tr.SOURCING_EVENTS == {"candidate.opening_interest", "candidate.hiring_interest"}
+    assert tr.SOURCING_EVENTS == {"candidate.opening_interest", "candidate.hiring_interest", "candidate.reengagement"}
     assert TalentSavedSearch.__tablename__ == "talent_saved_searches"

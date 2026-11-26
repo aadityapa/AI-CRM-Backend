@@ -1,12 +1,12 @@
 """RMG / GM pending work — ONE list, shown in two places (28 Sep 2026).
 
-User ask: "all RMG & GM pending tasks in the Screening Desk, each opening the
+User ask: "all RMG & GM pending tasks in the RMG Desk, each opening the
 exact place to act — L1 schedule, L2 schedule, feedback pending, template
 request … and the same on the Dashboard, so they see it two ways", plus
 "when any interview is done, RMG gets told and it stays highlighted until
 they have looked".
 
-`screener_tasks(db, user)` is the list. The Screening Desk header renders it
+`screener_tasks(db, user)` is the list. The RMG Desk header renders it
 as a task board (`GET /api/screening-desk/tasks`) and the Dashboard work desk
 (`services/work_desk.py`) turns the same categories into its tabs — so the
 two can never disagree. No rule is invented here: the candidate categories
@@ -84,7 +84,7 @@ CATEGORIES: dict[str, tuple[str, str, str, bool]] = {
     "headcount": ("Headcount changes", "Sales asked to change the number of positions.", "users", False),
     "templates": ("Template requests", "TA needs an interview template for a position.", "layout", False),
     # The GM's billing chain (29 Sep 2026, user ask: "timesheets pending for approval,
-    # Proforma and original invoices on the GM's Dashboard and Screening Desk").
+    # Proforma and original invoices on the GM's Dashboard and RMG Desk").
     # Present only for a login that may approve timesheets / raise the Proforma.
     "ts_approve": ("Timesheets to approve", "Sales submitted these sheets — review, approve or reject.",
                    "clock", False),

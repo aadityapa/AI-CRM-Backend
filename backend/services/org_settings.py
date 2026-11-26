@@ -56,6 +56,8 @@ KEYS: dict[str, tuple[str, str]] = {
     "scheduler.project_closures": ("", "true"),
     "scheduler.employee_separations": ("", "true"),
     "scheduler.release_reminders": ("", "true"),
+    "scheduler.talent_pool_freshness": ("", "true"),
+    "scheduler.bench_escalation": ("", "true"),
     "scheduler.prompt_log_retention": ("", "true"),
     "scheduler.interview_feedback_due": ("", "true"),
     "scheduler.ai_interview_reminders": ("", "true"),

@@ -134,15 +134,19 @@ def invoice_stage(*, kind, payment_status, paid_amount, tds_deducted,
                   customer_approved: bool, irn: bool) -> str:
     """PURE twin of `invoice_stage_case()`.
 
-    Paid wins; then any money on it (cash or TDS) = partially paid — an older
-    invoice paid before the approval / IRN rule stays with its money; then the
-    approval → IRN steps; then unpaid (IRN in, nothing received)."""
+    Paid wins; then CASH received on it = partially paid — an older invoice paid
+    before the approval / IRN rule stays with its money; then the approval → IRN
+    steps; then unpaid (IRN in, no cash received).
+
+    21 Nov 2026 (user report): a TDS deduction alone is NOT money received — an
+    invoice with ₹0 paid and only TDS booked "pending from client" read Partially
+    paid. It is Unpaid now; `tds_deducted` is kept in the signature for callers."""
     k = getattr(kind, "value", kind)
     if k == "Proforma":
         return "proforma"
     if str(getattr(payment_status, "value", payment_status) or "") == "Paid":
         return "paid"
-    if float(paid_amount or 0) > 0 or float(tds_deducted or 0) > 0:
+    if float(paid_amount or 0) > 0:
         return "partially_paid"
     if not customer_approved:
         return "awaiting_customer"
@@ -162,8 +166,8 @@ def invoice_stage_case():
     counts and the Finance desk all read this, so they can never disagree."""
     from models.finance import Invoice, InvoiceKind, PaymentStatus
 
-    money = sa.or_(sa.func.coalesce(Invoice.paid_amount, 0) > 0,
-                   sa.func.coalesce(Invoice.tds_deducted, 0) > 0)
+    # Cash only — a TDS deduction booked "pending from client" is not money in.
+    money = sa.func.coalesce(Invoice.paid_amount, 0) > 0
     return sa.case(
         (Invoice.kind == InvoiceKind.PROFORMA.value, "proforma"),
         (Invoice.payment_status == PaymentStatus.PAID, "paid"),

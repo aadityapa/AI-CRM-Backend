@@ -79,12 +79,13 @@ def test_one_stage_per_invoice_pure():
     assert st(**base, customer_approved=False, irn=False) == "awaiting_customer"
     assert st(**base, customer_approved=True, irn=False) == "pending_einvoice"
     assert st(**base, customer_approved=True, irn=True) == "unpaid"
-    # Money in (cash or TDS) wins over the approval steps — the old invoice paid
-    # before the rule is never in Awaiting customer AND Partially paid.
+    # Cash in wins over the approval steps — the old invoice paid before the
+    # rule is never in Awaiting customer AND Partially paid.
     assert st(kind="Tax", payment_status="Partially_Paid", paid_amount=10, tds_deducted=0,
               customer_approved=False, irn=False) == "partially_paid"
+    # 21 Nov 2026 (user report): TDS booked with ₹0 cash is NOT money received.
     assert st(kind="Tax", payment_status="Partially_Paid", paid_amount=0, tds_deducted=5,
-              customer_approved=True, irn=True) == "partially_paid"
+              customer_approved=True, irn=True) == "unpaid"
     assert st(kind="Tax", payment_status="Paid", paid_amount=118, tds_deducted=0,
               customer_approved=False, irn=False) == "paid"
 
@@ -115,6 +116,10 @@ def _invoices(db):
                         grand_total=Decimal("234961.6"), paid_amount=Decimal("211464.6"),
                         balance_amount=Decimal("23497"), payment_status="Partially_Paid",
                         customer_approved_at=NOW, irn_number="y" * 64),
+        "tds_only": Invoice(invoice_number="T", kind="Tax", project_id=p_old.id, po_id=po.id,
+                            invoice_date=date(2026, 9, 4), sub_total=100, tax_amount=18, grand_total=118,
+                            balance_amount=108, paid_amount=0, tds_deducted=10,
+                            payment_status="Partially_Paid", customer_approved_at=NOW, irn_number="t" * 64),
         "paid": Invoice(invoice_number="E", kind="Tax", project_id=p_old.id, po_id=po.id,
                         invoice_date=date(2026, 9, 7), sub_total=100, tax_amount=18, grand_total=118,
                         balance_amount=0, paid_amount=118, payment_status="Paid"),
@@ -131,7 +136,7 @@ def test_sql_stage_matches_the_pure_rule_and_each_invoice_is_in_one_tab(db):
     from models import Invoice
     _, rows = _invoices(db)
     got = dict(db.execute(select(Invoice.invoice_number, billing_rules.invoice_stage_case())).all())
-    assert got == {"A": "awaiting_customer", "B": "pending_einvoice", "C": "unpaid",
+    assert got == {"A": "awaiting_customer", "B": "pending_einvoice", "C": "unpaid", "T": "unpaid",
                    "KRNX26-27-03-MH": "partially_paid", "E": "paid", "PI-1": "proforma"}
     for inv in rows.values():
         assert billing_rules.stage_of_invoice(inv) == got[inv.invoice_number]
@@ -139,6 +144,29 @@ def test_sql_stage_matches_the_pure_rule_and_each_invoice_is_in_one_tab(db):
     awaiting = db.execute(select(Invoice.invoice_number).where(
         billing_rules.awaiting_customer_clause(start=(2000, 1)))).scalars().all()
     assert awaiting == ["A"]
+
+
+def test_finance_tab_reconciles_its_invoices_with_the_invoice_tabs(db, monkeypatch):
+    """21 Nov 2026 (CEO report: "139 invoices paid, the dashboard did not move").
+    The Finance tab now counts its period's invoices by the SAME stage rule as the
+    Invoices tabs, and names the data-window invoices that fall before the period."""
+    from models import Invoice
+    from services.executive_dashboard import _invoice_stages, stage_counts
+    from services.revenue_report import Month, Period
+
+    assert stage_counts([("paid", 100), ("paid", 50), ("unpaid", 10), ("proforma", 5)])["paid"] == \
+        {"count": 2, "amount": 150.0}
+    monkeypatch.setattr(billing_rules, "data_start", lambda: (2026, 3))
+    _, rows = _invoices(db)
+    march = Invoice(invoice_number="M-1", kind="Tax", project_id=rows["paid"].project_id,
+                    invoice_date=date(2026, 3, 20), sub_total=100, tax_amount=18, grand_total=118,
+                    balance_amount=0, paid_amount=118, payment_status="Paid")
+    db.add(march); db.commit()
+    got = _invoice_stages(db, Period("fy", Month(2026, 9)))
+    st = got["stages"]
+    assert st["paid"]["count"] == 1 and st["partially_paid"]["count"] == 1 and st["unpaid"]["count"] == 2
+    assert got["count"] == 6                               # the Proforma is not counted
+    assert got["before"]["count"] == 1 and got["before"]["stages"]["paid"]["count"] == 1
 
 
 def test_partially_paid_invoice_takes_the_next_advice(db):
@@ -233,7 +261,7 @@ def test_status_column_sql_matches_the_pure_rule_and_fits_its_stage(db):
     db.commit()
     got = dict(db.execute(select(Invoice.invoice_number, billing_rules.invoice_status_case(today))).all())
     assert got == {"A": "not_due", "B": "due_soon", "C": "overdue", "KRNX26-27-03-MH": "overdue",
-                   "E": "paid_tds_pending", "PI-1": "proforma_returned"}
+                   "T": "overdue", "E": "paid_tds_pending", "PI-1": "proforma_returned"}
     for inv in rows.values():
         stage = billing_rules.stage_of_invoice(inv)
         pure = billing_rules.invoice_status(stage=stage, returned=bool(inv.returned_at),

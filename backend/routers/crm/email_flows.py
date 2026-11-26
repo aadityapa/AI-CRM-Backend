@@ -259,6 +259,13 @@ EVENTS: list[dict] = [
                     "candidate applies on the public careers page. They are already interested and wait at "
                     "Sourcing for Technical Screening.",
      "default_roles": ["TA"]},
+    # My Workspace (25 Nov 2026): an employee applies to an open position from their own login.
+    {"event": "employee.internal_application",
+     "label": "Employee applied to an open position (My Workspace)",
+     "description": "Sent to the TAs assigned to the position (every TA when none is assigned) when a "
+                    "Karnex employee applies from My Workspace with their Karnex resume. They wait at "
+                    "Sourcing, already interested, marked Internal.",
+     "default_roles": ["TA"]},
     {"event": "careers.general_application",
      "label": "Résumé sent from the careers page (no position)",
      "description": "Sent to TA when someone sends a résumé from the careers page without picking a "
@@ -329,7 +336,7 @@ EVENTS: list[dict] = [
     {"event": "profile.fast_tracked",
      "label": "Internal candidate sent straight to Sales",
      "description": "Sent to the TA who applied a candidate when RMG / GM fast-track them to Sales "
-                    "for customer screening from the Screening Desk (an existing Karnex employee — "
+                    "for customer screening from the RMG Desk (an existing Karnex employee — "
                     "L1 and L2 skipped), so no interview gets booked. Sales hears through the "
                     "Sales Screening hand-off.",
      "default_roles": ["TA"]},
@@ -377,6 +384,32 @@ EVENTS: list[dict] = [
      "description": "To the TA who added the candidate, when the candidate used the “Remove me from your "
                     "talent pool” link in one of our emails. They are no longer searched, suggested or sent "
                     "opening emails.",
+     "default_roles": []},
+    {"event": "training.result",
+     "label": "Training re-interview result — the trainer is told",
+     "description": "Sent to the plan's trainer when a training re-interview is scored: passed (ready to "
+                    "place) or not yet (keep training), with a link to the plan.",
+     "default_roles": []},
+    {"event": "bench.escalation",
+     "label": "Bench 30+ days — weekly digest to RMG / GM",
+     "description": "Once a week: everyone on the bench for more than 30 days, with their skills — place "
+                    "them, start a training plan or move them to a group.",
+     "default_roles": ["RMG"]},
+    {"event": "bench.resume_shared",
+     "label": "Resume shared with Sales",
+     "description": "RMG / GM sent a bench person's company-format resume to Sales: a Word and a PDF link "
+                    "(valid 14 days, no login needed) to forward to the customer.",
+     "default_roles": []},
+    {"event": "talent_pool.freshness",
+     "label": "Talent Pool — records that need a call (weekly)",
+     "description": "Once a week to each TA: how many of their candidates have a CV older than 6 months or "
+                    "notice / CTC not confirmed for 90 days.",
+     "default_roles": []},
+    {"event": "employee.task_assigned",
+     "label": "Task from RMG — the employee is told",
+     "description": "Sent to the employee (their own login) when RMG / GM assign them a task on "
+                    "Bench & Deployed: the task, its priority and due date, and a link to My Workspace. "
+                    "Only that person receives it.",
      "default_roles": []},
     {"event": "interview.panel_assigned",
      "label": "You are taking this interview — panel member notified",
@@ -455,7 +488,7 @@ EVENTS: list[dict] = [
     {"event": "interview.result_recorded",
      "label": "Interview done — result to review",
      "description": "Sent to everyone who screens (RMG · GM) when someone else records an interview "
-                    "verdict (a customer round, a panel interviewer). It links to the Screening Desk's "
+                    "verdict (a customer round, a panel interviewer). It links to the RMG Desk's "
                     "\"Results to review\" list, where the result stays highlighted until marked reviewed.",
      "default_roles": ["RMG", "GM"]},
     {"event": "interview.feedback_due",

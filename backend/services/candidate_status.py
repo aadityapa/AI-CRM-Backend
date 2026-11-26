@@ -176,7 +176,7 @@ STATUS_DEFS: list[StatusDef] = [
        "in the history. Release the hold to continue.",
        _PRE_REVIEW),
     _d("technical_screening", "Technical Screening", WARN, "screening",
-       "With RMG / GM — they screen the CV and shortlist or reject it on the Screening Desk.",
+       "With RMG / GM — they screen the CV and shortlist or reject it on the RMG Desk.",
        _PRE_REVIEW),
     _d("rmg_rejected", "RMG Rejected", BAD, "screening",
        "RMG / GM rejected the candidate at screening or review.",
@@ -827,7 +827,7 @@ def attach_to_rows(db, rows: list[dict], *, id_key: str = "profile_id",
     """Add the status of each row's profile (rows keyed by a profile id) in place.
 
     For lists whose rows are not profiles themselves — Applied Candidates
-    (resume rows), the Screening Desk. One profile query + the three fact
+    (resume rows), the RMG Desk. One profile query + the three fact
     queries for the whole page; a row with no profile gets None.
     """
     from sqlalchemy import select

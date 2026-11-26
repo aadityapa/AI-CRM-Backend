@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 import rate_limit as _rl
-from crm_deps import CurrentUser, gated_read, gated_write, get_crm_db, screener_or
+from crm_deps import CurrentUser, gated_read, gated_write, get_crm_db, page_or, screener_or
 from models import Requirement
 from schemas.common import envelope
 from services import careers
@@ -41,7 +41,8 @@ _PHONE_RE = re.compile(r"^[+()\-\s\d]{7,20}$")
 CAREERS_READ = screener_or(gated_read("requirements", "TA", "RMG", "Sales", "Sales_Head"))
 CAREERS_WRITE = screener_or(gated_write("requirements", "RMG", "Sales_Head"))
 #: The Careers Applications tab (6 Nov 2026, user rule: TA, RMG and GM; Admin / CEO implicit).
-APPLICATIONS_READ = screener_or(gated_read("requirements", "TA", "RMG"))
+#: Also open to a role granted the "Careers Applications" page (25 Nov 2026).
+APPLICATIONS_READ = page_or("careers-applications", screener_or(gated_read("requirements", "TA", "RMG")))
 
 
 # ------------------------------------------------------------------ public

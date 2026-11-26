@@ -433,8 +433,9 @@ def convert_to_tax_invoice(db: Session, invoice: Invoice, actor, *,
         raise HTTPException(status_code=400,
                             detail=f"{invoice.invoice_number} was returned to the GM — wait for it to be reissued")
     number = (invoice_number or "").strip() or next_sequence_number(db, Invoice, Invoice.invoice_number, TAX_PREFIX)
-    if number != invoice.invoice_number:
-        ensure_unique_invoice_number(db, number)
+    # One number, once (26 Nov 2026): checked whatever was typed — case,
+    # spaces and dash look-alikes ignored — and stored normalized.
+    number = ensure_unique_invoice_number(db, number, exclude_id=invoice.id)
     po = db.get(PurchaseOrder, invoice.po_id) if invoice.po_id else None
     # Every check BEFORE the first write: a refused conversion must leave the
     # Proforma exactly as it was, even inside a session nobody rolls back.
