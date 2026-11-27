@@ -373,21 +373,22 @@ def _notify_returned(db: Session, invoice: Invoice, actor, reason: str) -> None:
     )
 
 
-def _notify_generated(db: Session, invoice: Invoice, actor) -> None:
+def _notify_generated(db: Session, invoice: Invoice, actor, pi: str | None = None) -> None:
+    pi = pi or invoice.proforma_number
     # 5 Oct 2026: the Sales Manager OR the Sales Head sends it to the customer
     # and confirms the customer's approval back to Finance (IRN next).
     notify_roles(
         db, [ROLE_SALES_MANAGER, "Sales_Head"],
         f"Invoice {invoice.invoice_number} generated — send it to the customer",
         f"Finance generated the original invoice {invoice.invoice_number} "
-        f"(from proforma {invoice.proforma_number}) for ₹{float(invoice.grand_total or 0):,.2f} incl. GST. "
+        f"(from proforma {pi or '—'}) for ₹{float(invoice.grand_total or 0):,.2f} incl. GST. "
         f"Due {invoice.due_date.isoformat() if invoice.due_date else '—'}. Send it to the customer; once "
         "they accept it unchanged, press \"Confirm customer approval\" on the invoice so Finance adds the IRN.",
         f"/invoices/{invoice.id}", exclude_user_id=getattr(actor, "id", None),
         event=EVENT_INVOICE_GENERATED, actor=actor,
         dedupe_prefix=f"{EVENT_INVOICE_GENERATED}:{invoice.id}",
         related_type="invoice", related_id=invoice.id,
-        rows=[("Invoice", invoice.invoice_number), ("Proforma", invoice.proforma_number or "—"),
+        rows=[("Invoice", invoice.invoice_number), ("Proforma", pi or "—"),
               ("Amount", f"₹{float(invoice.grand_total or 0):,.2f}")],
     )
 
@@ -424,7 +425,9 @@ def convert_to_tax_invoice(db: Session, invoice: Invoice, actor, *,
 
     In place, not a copy: the id, lines, GST and PO link stay, so every link
     already sent (bell, email, share QR) keeps opening the same document. The
-    PI number moves to `proforma_number`; the tax number is what Finance typed
+    PI number is REMOVED (27 Nov 2026, user rule: once the original invoice
+    exists the Proforma and its number leave the tool); it is kept only on the
+    activity log line and the notice. The tax number is what Finance typed
     or the next INV-YYYY-NNN. The PO is drawn down NOW, re-checking balance,
     because other invoices may have consumed it since the Proforma was raised.
     """
@@ -441,7 +444,9 @@ def convert_to_tax_invoice(db: Session, invoice: Invoice, actor, *,
     # Proforma exactly as it was, even inside a session nobody rolls back.
     ensure_po_covers(po, po_draw_amount(invoice.sub_total))   # base value, not incl. GST
 
-    invoice.proforma_number = invoice.proforma_number or invoice.invoice_number
+    pi = invoice.proforma_number or invoice.invoice_number
+    invoice.proforma_number = None
+    invoice._converted_from = pi        # read by the route's activity line (not stored)
     invoice.invoice_number = number
     invoice.kind = InvoiceKind.TAX.value
     if invoice_date is not None:
@@ -459,5 +464,5 @@ def convert_to_tax_invoice(db: Session, invoice: Invoice, actor, *,
         freeze_parties(db, invoice, source="converted", force=True)
     db.flush()
     consume_po_for_invoice(db, invoice, po, getattr(actor, "id", None))
-    _notify_generated(db, invoice, actor)
+    _notify_generated(db, invoice, actor, pi)
     return invoice

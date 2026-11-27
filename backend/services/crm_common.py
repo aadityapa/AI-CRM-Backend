@@ -91,11 +91,18 @@ def log_activity(db: Session, log_model, fk_field: str, entity_id: int, user_id:
                      action_type=action_type, comment=comment))
 
 
-def next_sequence_number(db: Session, model, column, prefix: str) -> str:
-    """Generate PREFIX-YYYY-NNN (e.g. REQ-2026-001), scanning existing max for this year."""
+def next_sequence_number(db: Session, model, column, prefix: str, *also_columns) -> str:
+    """Generate PREFIX-YYYY-NNN (e.g. REQ-2026-001), scanning existing max for this year.
+
+    `also_columns` are scanned too — a Proforma's PI number moves from
+    `invoice_number` to `proforma_number` when Finance converts it, and the
+    counter must still count it, or the next Proforma reuses the number (26 Nov 2026).
+    """
     year = datetime.now().year
     like = f"{prefix}-{year}-%"
-    values = db.execute(select(column).where(column.like(like))).scalars().all()
+    values = []
+    for col in (column, *also_columns):
+        values += db.execute(select(col).where(col.like(like))).scalars().all()
     max_n = 0
     for v in values:
         m = re.match(rf"{re.escape(prefix)}-{year}-(\d+)$", str(v))

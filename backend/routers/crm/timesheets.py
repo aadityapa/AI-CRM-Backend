@@ -2090,6 +2090,27 @@ def timesheet_po_options(
     suggested = (covering[0] if len(covering) == 1
                  else matched_live[0] if len(matched_live) == 1 else None)
 
+    # 27 Nov 2026 — no live PO: the work month may sit on a PO that has since
+    # EXPIRED (Feb 2026 work billed in Nov). Suggest the PO whose dates cover the
+    # month and whose balance pays the sheet, rather than leaving the project's
+    # funding PO (often a later period with too little left) pre-selected.
+    if suggested is None:
+        try:
+            _left = Decimal(str(billing_progress(db, ts).get("remaining") or 0))
+        except Exception:  # noqa: BLE001 — a suggestion is advice only
+            _left = Decimal(0)
+        usable = [r for r in po_rows
+                  if r["selectable"] and r["status"] != "Cancelled" and _covers(r)
+                  and (r["balance_value"] is None or r["balance_value"] > 0)
+                  and (r["employee_match"] or r.get("project_allocated") is not None)]
+        enough = [r for r in usable
+                  if r["balance_value"] is None or Decimal(str(r["balance_value"])) >= _left]
+        pool = enough or usable
+        pool.sort(key=lambda r: (not r["employee_match"],
+                                 -(float(r["balance_value"]) if r["balance_value"] is not None else 1e18)))
+        if pool:
+            suggested = pool[0]
+
     # ---- the month's rate from Commercial Details ---------------------------
     assignment = get_assignment_or_400(db, ts)
     period_start, period_end = sheet_billing_bounds(ts, assignment)
@@ -2372,7 +2393,7 @@ def generate_invoice_from_timesheet(
         db.delete(returned)
         db.flush()
     else:
-        proforma_number = next_sequence_number(db, Invoice, Invoice.invoice_number, PROFORMA_PREFIX)
+        proforma_number = next_sequence_number(db, Invoice, Invoice.invoice_number, PROFORMA_PREFIX, Invoice.proforma_number)
         ensure_unique_invoice_number(db, proforma_number)
     invoice_format = resolve_invoice_format(db, ts.project_id, getattr(body, "invoice_format", None))
     invoice = Invoice(
@@ -2547,7 +2568,7 @@ def _raise_split_proformas(db: Session, ts: Timesheet, body: GenerateInvoiceIn,
         if reuse:
             number = reuse.pop(0)
         else:
-            number = next_sequence_number(db, Invoice, Invoice.invoice_number, PROFORMA_PREFIX)
+            number = next_sequence_number(db, Invoice, Invoice.invoice_number, PROFORMA_PREFIX, Invoice.proforma_number)
             ensure_unique_invoice_number(db, number)
         qty = p["qty"]
         rng = ranges.get(p["po_id"])

@@ -1539,7 +1539,7 @@ def convert_proforma(invoice_id: int, body: ConvertProformaIn | None = None,
     )
     log_timesheet_activity(db, invoice, user.id, "INVOICE_GENERATED",
                            f"Original invoice {invoice.invoice_number} generated from proforma "
-                           f"{invoice.proforma_number} for {float(invoice.grand_total or 0):,.2f}")
+                           f"{getattr(invoice, '_converted_from', None) or '—'} for {float(invoice.grand_total or 0):,.2f}")
     db.commit()
     db.refresh(invoice)
     return envelope(serialize_invoice(invoice, detail=True, db=db),

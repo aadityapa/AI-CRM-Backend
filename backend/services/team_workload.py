@@ -11,15 +11,16 @@ per person — and it never raises (a broken lookup leaves the plain list).
 
 Definitions the card prints (keep them in step with the UI hint):
 
-* **Active positions** — positions the person is on whose requirement is not
-  settled (`SETTLED_REQUIREMENT_STATUSES`: Fulfilled · Closed · Cancelled and the
-  two rejections) — what they are expected to work today.
+* **Active positions** — positions the person is on whose requirement is neither
+  settled (Fulfilled · Closed · Cancelled and the two rejections) nor On Hold, on a
+  deal that is New / Active (`position_is_active`) — what they work today. A held
+  or closed position drops out and comes back when the deal is reactivated.
 * **Live candidates** — TA: candidacies they own (`ta_owner_id`) that are neither
-  closed (`REJECTED_BUCKET`) nor Joined, nor hidden. Hiring Manager: candidates on
+  closed (`REJECTED_BUCKET`) nor Joined, nor hidden, on a New / Active deal. Hiring Manager: candidates on
   their positions waiting for THEIR review or sign-off.
 * **Last activity** — the newest row they wrote on a candidacy or a position
   activity log, with its action words.
-* **Recent** — the 5 positions they were assigned most recently (any status).
+* **Recent** — the 5 ACTIVE positions they were assigned most recently.
 * **Suggested** — the lowest load (`load_score`), ties broken by who was given a
   position least recently, then by name; people already on the team are never
   suggested, and nothing is suggested when fewer than two can be picked.
@@ -38,6 +39,21 @@ RECENT_LIMIT = 5
 SETTLED_REQUIREMENT_VALUES = {
     "Fulfilled", "Closed", "Cancelled", "Sales_Head_Rejected", "Engineering_Rejected",
 }
+#: A position on hold is not counted either (27 Nov 2026, user rule: "only active;
+#: closed or hold drop out of the load, and come back when the deal is active again").
+INACTIVE_REQUIREMENT_VALUES = SETTLED_REQUIREMENT_VALUES | {"On_Hold"}
+#: The deal itself must be live — a held / closed / rejected / archived opportunity
+#: never counts, whatever its requirement still says.
+LIVE_DEAL_STAGES = {"New", "Active"}
+
+
+def position_is_active(requirement_status, deal_stage) -> bool:
+    """True when a position counts in someone's load. PURE."""
+    sv = getattr(requirement_status, "value", requirement_status)
+    st = getattr(deal_stage, "value", deal_stage)
+    if sv in INACTIVE_REQUIREMENT_VALUES:
+        return False
+    return st is None or st in LIVE_DEAL_STAGES
 #: Positions → level words. Tuned for a TA working 2–5 positions at a time.
 LIGHT_MAX = 2
 MODERATE_MAX = 5
@@ -70,6 +86,11 @@ def pick_suggestion(rows: list[dict], exclude: set[int] | None = None) -> int | 
         return (load_score(w.get("active_positions", 0), w.get("live_candidates", 0)), last, r["name"].lower())
 
     return int(min(pool, key=key)["id"])
+
+
+def _live_stage_members():
+    from models import PipelineStage
+    return [m for m in PipelineStage if m.value in LIVE_DEAL_STAGES]
 
 
 def _words(action: str | None) -> str:
@@ -108,7 +129,7 @@ def workload_for(db: Session, kind: str, ids: list[int]) -> dict[int, dict]:
     rows = db.execute(
         select(team.user_id, team.assigned_at, Requirement.id, Requirement.req_number, Requirement.title,
                Requirement.status, Requirement.no_of_positions, Requirement.opportunity_id,
-               Opportunity.opp_id, Opportunity.title, Customer.name)
+               Opportunity.opp_id, Opportunity.title, Customer.name, Opportunity.pipeline_stage)
         .join(Requirement, Requirement.id == team.requirement_id)
         .join(Opportunity, Opportunity.id == Requirement.opportunity_id, isouter=True)
         .join(Customer, Customer.id == Requirement.customer_id, isouter=True)
@@ -120,21 +141,22 @@ def workload_for(db: Session, kind: str, ids: list[int]) -> dict[int, dict]:
                                 "last_assigned_at": None, "last_activity_at": None, "last_activity": "",
                                 "recent": []} for i in ids}
     my_opps: dict[int, set[int]] = {i: set() for i in ids}
-    for uid, at, rid, rno, rtitle, status, npos, oid, opp_no, opp_title, cust in rows:
+    for uid, at, rid, rno, rtitle, status, npos, oid, opp_no, opp_title, cust, stage in rows:
         w = out[int(uid)]
         sv = getattr(status, "value", status)
+        if not position_is_active(status, stage):
+            continue
         if w["last_assigned_at"] is None:
             w["last_assigned_at"] = _iso(at)
-        if sv not in SETTLED_REQUIREMENT_VALUES:
-            w["active_positions"] += 1
-            w["open_headcount"] += int(npos or 0)
-            if oid:
-                my_opps[int(uid)].add(int(oid))
+        w["active_positions"] += 1
+        w["open_headcount"] += int(npos or 0)
+        if oid:
+            my_opps[int(uid)].add(int(oid))
         if len(w["recent"]) < RECENT_LIMIT:
             w["recent"].append({
                 "requirement_id": int(rid), "req_number": rno, "opportunity_id": oid,
                 "opp_id": opp_no, "title": opp_title or rtitle, "customer": cust,
-                "status": sv, "active": sv not in SETTLED_REQUIREMENT_VALUES, "assigned_at": _iso(at),
+                "status": sv, "active": True, "assigned_at": _iso(at),
             })
 
     closed = [m for m in PipelineStatus if m.value in REJECTED_BUCKET or m.value == "Joined"]
@@ -155,8 +177,10 @@ def workload_for(db: Session, kind: str, ids: list[int]) -> dict[int, dict]:
     else:
         owned = db.execute(
             select(CandidateProfile.ta_owner_id, sa.func.count(CandidateProfile.id))
+            .join(Opportunity, Opportunity.id == CandidateProfile.opportunity_id)
             .where(CandidateProfile.ta_owner_id.in_(ids), CandidateProfile.is_hidden.is_(False),
-                   CandidateProfile.pipeline_status.notin_(closed))
+                   CandidateProfile.pipeline_status.notin_(closed),
+                   Opportunity.pipeline_stage.in_(_live_stage_members()))
             .group_by(CandidateProfile.ta_owner_id)
         ).all()
         for uid, n in owned:

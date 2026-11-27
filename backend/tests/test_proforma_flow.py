@@ -193,7 +193,7 @@ def test_a_proforma_takes_no_money_until_finance_converts_it(world):
     assert r.status_code == 200, r.text
     body = r.json()["data"]
     assert body["kind"] == "Tax" and body["invoice_number"] == "KRNX26-27-35-CT"
-    assert body["proforma_number"] == "PI-2026-001"           # the customer's reference survives
+    assert body["proforma_number"] is None                     # 27 Nov 2026: the PI number leaves the tool
     assert body["invoice_format"] == {"sac": True, "leave": True, "per_day": False}   # carried over
     s.refresh(po)
     s.refresh(inv)
