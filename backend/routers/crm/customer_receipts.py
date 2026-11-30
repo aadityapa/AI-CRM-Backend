@@ -162,9 +162,12 @@ class ReceiptTdsIn(BaseModel):
     invoice_id: int
     #: Percent the customer deducted; wins over tds_amount.
     tds_rate: Decimal | None = Field(default=None, gt=0, le=30)
-    #: "taxable" (before GST — default) | "total".
+    #: "taxable" (before GST — default) | "total" | "received" (30 Nov 2026).
     tds_base: str | None = Field(default=None, max_length=16)
     tds_amount: Decimal | None = Field(default=None, gt=0)
+    #: With tds_base "received": what the customer paid for this invoice; the
+    #: TDS is the rest of its open balance and this is the cash mapped to it.
+    received_amount: Decimal | None = Field(default=None, gt=0)
     section: str | None = Field(default=None, max_length=16)
 
 
@@ -787,16 +790,22 @@ def create_receipt(body: ReceiptIn, db: Session = Depends(get_crm_db),
     # TDS first: it settles part of each invoice, so the cash is spread over
     # what the customer actually owes in money (balance − TDS).
     tds_total = Decimal("0")
+    received_cash: dict[int, Decimal] = {}
     for t in tds_items:
         inv = by_id[t.invoice_id]
-        figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount)
+        figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount,
+                                   received=t.received_amount)
         tds_svc.book(db, inv, figures, section=t.section, receipt_id=receipt.id, user_id=user.id)
         tds_total += _d(figures["amount"])
+        if figures.get("received") is not None:
+            received_cash[inv.id] = figures["received"]
     receipt.tds_total = tds_total
-    if body.items:
+    if body.items or received_cash:
+        # "Amount received" typed in the TDS step is the cash this invoice takes.
+        rows = ([(by_id[it.invoice_id], received_cash.get(it.invoice_id, it.amount)) for it in body.items]
+                if body.items else [(i, received_cash.get(i.id)) for i in invoices])
         try:
-            plan, left = plan_mapping(_d(body.amount) - prior,
-                                      [(by_id[it.invoice_id], it.amount) for it in body.items])
+            plan, left = plan_mapping(_d(body.amount) - prior, rows)
         except ValueError as exc:
             db.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1061,14 +1070,20 @@ def allocate_receipt(receipt_id: int, body: AllocateIn, db: Session = Depends(ge
             raise HTTPException(status_code=400, detail="TDS is listed twice for one invoice")
         seen.add(t.invoice_id)
     tds_added = Decimal("0")
+    received_cash: dict[int, Decimal] = {}
     for t in body.tds or []:
         inv = by_id[t.invoice_id]
-        figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount)
+        figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount,
+                                   received=t.received_amount)
         tds_svc.book(db, inv, figures, section=t.section, receipt_id=receipt.id, user_id=user.id)
         tds_added += _d(figures["amount"])
+        if figures.get("received") is not None:
+            received_cash[inv.id] = figures["received"]
     try:
+        # "Amount received" typed in the TDS step is the cash this invoice takes.
         plan, left = plan_mapping(_d(receipt.unallocated_amount),
-                                  [(by_id[it.invoice_id], it.amount) for it in body.items])
+                                  [(by_id[it.invoice_id], received_cash.get(it.invoice_id, it.amount))
+                                   for it in body.items])
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc

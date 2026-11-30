@@ -67,7 +67,11 @@ def test_open_roles_show_only_the_name_and_jd(db, tmp_path, monkeypatch):
     out = ep.open_roles(db, asha, resume_data)
     assert [r["id"] for r in out["roles"]] == [req.id]                 # a held deal's role is not offered
     role = out["roles"][0]
-    assert set(role) == {"id", "opportunity_id", "title", "jd", "skills", "posted", "fit", "applied"}
+    # 27 Nov 2026: location / work mode / band are shown; the customer, budget and rate never.
+    assert set(role) == {"id", "opportunity_id", "title", "code", "jd", "skills", "posted", "fit", "applied",
+                         "location", "cities", "work_mode", "experience", "experience_min", "experience_max",
+                         "openings", "jd_files"}
+    assert role["experience"] == "3–6 yrs" and "customer" not in role and "budget" not in str(role)
     assert "Harman" not in role["jd"] and "our client" in role["jd"]   # the customer is never named
     assert role["fit"]["matched"] == ["CAPL", "Python"] and role["fit"]["band"] == "good"
     assert "CANoe" in out["your_skills"] and role["applied"] is None

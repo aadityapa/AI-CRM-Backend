@@ -82,17 +82,44 @@ def _lower_email(value: str | None) -> str:
 
 def my_employee_ids(db: Session, user) -> list[int]:
     """The employee rows that ARE this login: `employees.user_id`, else the
-    official mailbox. ONE query; empty for a login nobody linked."""
+    official mailbox, else (27 Nov 2026) the personal mailbox or a username that
+    is an email. ONE query; a linked row first; empty for a login nobody linked.
+
+    27 Nov 2026 — reported: an invited employee read "Your login is not linked to
+    an Employees record" because HR's record held the person's email with a
+    different case / in the personal-email box. Every address is compared trimmed
+    and lower-cased now."""
     uid = getattr(user, "id", None)
-    email = _lower_email(getattr(user, "email", None))
+    emails = {_lower_email(getattr(user, "email", None)), _lower_email(getattr(user, "username", None))}
+    emails = {e for e in emails if e and "@" in e}
     conds = []
     if uid is not None:
         conds.append(Employee.user_id == uid)
-    if email:
-        conds.append(func.lower(func.coalesce(Employee.email, "")) == email)
+    if emails:
+        conds.append(func.lower(func.trim(func.coalesce(Employee.email, ""))).in_(emails))
+        conds.append(func.lower(func.trim(func.coalesce(Employee.personal_email, ""))).in_(emails))
     if not conds:
         return []
-    return list(db.execute(select(Employee.id).where(or_(*conds))).scalars().all())
+    rows = db.execute(select(Employee.id, Employee.user_id).where(or_(*conds))).all()
+    return [i for i, u in sorted(rows, key=lambda r: (r[1] != uid, r[0]))]
+
+
+def link_login(db: Session, emp: Employee, user) -> bool:
+    """Remember the match: an employee row found by email takes the login's id so
+    later reads are by key and HR sees the link. Never raises; True when written."""
+    uid = getattr(user, "id", None)
+    if not uid or emp.user_id == uid:
+        return False
+    try:
+        with db.begin_nested():
+            taken = db.execute(select(Employee.id).where(Employee.user_id == uid, Employee.id != emp.id)).scalar()
+            if taken:
+                return False
+            emp.user_id = uid
+            db.flush()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def panel_user_ids(db: Session, employee_id: int | None) -> list[int]:

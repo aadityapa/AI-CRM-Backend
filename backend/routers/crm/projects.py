@@ -176,11 +176,16 @@ def list_projects(
     customer_id: int | None = None,
     opportunity_id: int | None = None,
     billing_frequency: str | None = None,
+    billing_model: str | None = None,
     params: PageParams = Depends(page_params),
     db: Session = Depends(get_crm_db),
     user: CurrentUser = Depends(read_projects),
 ):
     stmt = select(Project).order_by(Project.id.desc())
+    if billing_model:
+        if billing_model not in ("TM", "SOW"):
+            raise HTTPException(status_code=400, detail="billing_model must be TM or SOW")
+        stmt = stmt.where(Project.billing_model == billing_model)
     if billing_frequency:
         try:
             stmt = stmt.where(Project.billing_frequency == BillingFrequency(billing_frequency))
@@ -241,6 +246,7 @@ def create_project(
         max_billable_days_month=body.max_billable_days_month,
         no_billing_period_days=body.no_billing_period_days,
         status=body.status,
+        billing_model=body.billing_model,
     )
     for attr in (
         "holidays_billable", "weekoff_billable", "leave_billable", "comp_off_billable",

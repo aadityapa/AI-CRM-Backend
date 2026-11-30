@@ -322,6 +322,88 @@ def customer_ledger(
     }, message="Customer ledger")
 
 
+@router.get("/invoice-ledger")
+def invoice_ledger(
+    customer_id: int | None = None,
+    branch_id: int | None = None,
+    project_id: int | None = None,
+    employee_id: int | None = None,
+    po_id: int | None = None,
+    owner_id: int | None = None,
+    period: str | None = None,
+    anchor: date | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    due_from: date | None = None,
+    due_to: date | None = None,
+    status: str | None = None,
+    stage: str | None = None,
+    gst_type: str | None = None,
+    tds: str | None = None,
+    amount_min: float | None = None,
+    amount_max: float | None = None,
+    days_late_min: int | None = None,
+    irn: bool | None = None,
+    approved: bool | None = None,
+    search: str = "",
+    sort: str = "date",
+    group_by: str | None = None,
+    page: int = 1,
+    limit: int = 100,
+    format: str | None = None,
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(LEDGER_READ),
+):
+    """The Customer Ledger (27 Nov 2026): one line per issued tax invoice by
+    invoice date — Invoice Date · No. · Basic · GST · Grand Total · Received ·
+    TDS · Balance — with a CA's filters, opening / closing balance, group totals,
+    CSV / Excel. `period=fy|quarter|month` + `anchor` set the window; explicit
+    `date_from` / `date_to` win. services/customer_invoice_ledger.py."""
+    from decimal import Decimal
+
+    from fastapi.responses import Response
+
+    from services import customer_invoice_ledger as svc
+    from services.search_terms import clean_search
+
+    if period and not (date_from or date_to):
+        date_from, date_to = svc.period_bounds(period, anchor or date.today())
+    if date_from and date_to and date_to < date_from:
+        raise HTTPException(status_code=400, detail="date_to is before date_from")
+    if branch_id is not None and branch_id < 0:
+        raise HTTPException(status_code=400, detail="branch_id must be 0 (no branch) or a branch id")
+    if gst_type and gst_type not in svc.GST_TYPES:
+        raise HTTPException(status_code=400, detail="gst_type must be intra or inter")
+    if tds and tds not in svc.TDS_STATES:
+        raise HTTPException(status_code=400, detail=f"tds must be one of {', '.join(svc.TDS_STATES)}")
+    if group_by and group_by not in ("customer", "branch", "project", "employee", "month", "owner"):
+        raise HTTPException(status_code=400, detail="group_by must be customer, branch, project, employee, month or owner")
+    f = svc.LedgerFilters(
+        customer_id=customer_id, branch_id=branch_id, project_id=project_id, employee_id=employee_id, po_id=po_id,
+        owner_id=owner_id, date_from=date_from, date_to=date_to, due_from=due_from, due_to=due_to,
+        status=svc.parse_csv(status, tuple(k for k, _ in svc.billing_rules.INVOICE_STATUSES), "status"),
+        stage=svc.parse_csv(stage, tuple(k for k, _ in svc.billing_rules.INVOICE_STAGES), "stage"),
+        gst_type=gst_type or None, tds=tds or None,
+        amount_min=Decimal(str(amount_min)) if amount_min is not None else None,
+        amount_max=Decimal(str(amount_max)) if amount_max is not None else None,
+        days_late_min=days_late_min, irn=irn, approved=approved, search=clean_search(search), sort=sort,
+    )
+    export = format in ("csv", "xlsx")
+    report = svc.ledger(db, f, group_by=group_by, page=max(page, 1), limit=max(1, min(limit, 500)), export=export)
+    cust = db.get(Customer, customer_id) if customer_id else None
+    title = f"Customer Ledger — {cust.name}" if cust else "Customer Ledger — all customers"
+    stamp = f"{report['window']['from'] or 'start'}_to_{report['window']['to'] or 'today'}"
+    if format == "csv":
+        return Response(content=svc.to_csv(report["rows"]), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="customer-ledger-{stamp}.csv"'})
+    if format == "xlsx":
+        return Response(content=svc.to_xlsx(report, title), headers={
+            "Content-Disposition": f'attachment; filename="customer-ledger-{stamp}.xlsx"'},
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    report["title"] = title
+    return envelope(data=report, message="Customer ledger")
+
+
 @router.get("/receivables")
 def receivables(
     as_of: date | None = None,

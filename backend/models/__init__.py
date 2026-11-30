@@ -71,3 +71,5 @@ from models.bench import (  # noqa: F401
 )
 from models.training import CandidateMerge, TrainingInterview, TrainingPlan  # noqa: F401
 from models.joining_documents import EmployeeJoiningDocument, JoiningDocumentType  # noqa: F401
+from models.employee_portal import EmployeeCareerEntry, EmployeeReferral  # noqa: F401
+from models.po_billing import POBillingPlanItem  # noqa: F401

@@ -8,7 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -276,35 +276,92 @@ def employee_import_template(db: Session = Depends(get_crm_db),
 
 
 @router.get("/export")
-def employee_export(db: Session = Depends(get_crm_db),
+def employee_export(status: str = "all", missing_only: bool = False,
+                    db: Session = Depends(get_crm_db),
                     user: CurrentUser = Depends(EMP_READ)):
-    """Every employee in the import's own column layout (plus ID), so an
-    export can be reviewed offline or extended with new rows and re-imported."""
+    """Every employee in the bulk upload's own layout — every field, the blank
+    key details highlighted — so HR fills the gaps and uploads it back
+    (30 Nov 2026). ``status`` all · active · inactive; ``missing_only`` keeps
+    the people with a key detail missing."""
     from fastapi import Response
     from services.employee_excel import build_export_workbook
-    data = build_export_workbook(db)
+    if status not in ("all", "active", "inactive"):
+        raise HTTPException(status_code=400, detail="status must be all, active or inactive")
+    data = build_export_workbook(db, status=status, missing_only=missing_only)
+    name = "employees-missing-details.xlsx" if missing_only else "employees.xlsx"
     return Response(data, media_type=_XLSX_MIME,
-                    headers={"Content-Disposition": 'attachment; filename="employees.xlsx"'})
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# Access-registry field keys a bulk upload may touch (the same map PUT uses).
+_BULK_LOCKS = ("name", "email", "phone", "employee_code", "profile_type", "department_id",
+               "designation_id", "reporting", "employment_type", "current_ctc", "bank_details",
+               "addresses", "separation")
+
+
+def _bulk_locked_fields(db: Session, user: CurrentUser) -> list[str]:
+    """Field keys this login's role keeps view-only on Employees — their
+    columns are ignored by a bulk upload, exactly like the greyed inputs."""
+    from services.access_templates import reject_view_only_fields
+    locked = []
+    for key in _BULK_LOCKS:
+        try:
+            reject_view_only_fields(db, user.id, set(user.roles), "employees", {key: 1}, {key: key})
+        except HTTPException:
+            locked.append(key)
+    return locked
+
+
+def _bulk_can_create(db: Session, user: CurrentUser) -> bool:
+    if user.is_admin:
+        return True
+    try:
+        from services.access_registry import mode_satisfies
+        from services.access_templates import effective_access
+        acc = effective_access(db, user.id, set(user.roles))
+        if acc.get("full"):
+            return True
+        if acc.get("visible_tabs") is not None:
+            return mode_satisfies((acc.get("tabs") or {}).get("employees"), "create")
+    except Exception:  # noqa: BLE001 — fall back to the role rule
+        pass
+    return "HR" in user.roles
 
 
 @router.post("/bulk-import")
 def employee_bulk_import(file: UploadFile = File(...),
+                         mode: str = Form("fill"),
+                         dry_run: bool = Form(False),
                          db: Session = Depends(get_crm_db),
-                         user: CurrentUser = Depends(EMP_CREATE)):
-    """Create employees from a filled template. Create-only: existing emails
-    are skipped, never overwritten. Per-row savepoints — one bad row fails
-    alone with a message naming the problem."""
-    from services.employee_excel import import_workbook
+                         user: CurrentUser = Depends(EMP_WRITE)):
+    """Upload the Employees Excel: existing people are matched (Karnex ID →
+    Official Email → Employee Code) and their BLANK details filled; new rows
+    become new employees. ``mode=overwrite`` also replaces values that differ.
+    A blank cell never erases. ``dry_run`` answers what would happen and saves
+    nothing. Per-row savepoints — one bad row fails alone (30 Nov 2026)."""
+    from services.employee_excel import MODES, import_workbook
     if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Upload the filled .xlsx template")
+        raise HTTPException(status_code=400, detail="Upload the Employees Excel (.xlsx)")
+    if mode not in MODES:
+        raise HTTPException(status_code=400, detail="mode must be fill or overwrite")
     content = file.file.read()
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 5 MB)")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 10 MB)")
     try:
-        result = import_workbook(db, content)
+        result = import_workbook(db, content, mode=mode,
+                                 can_create=_bulk_can_create(db, user),
+                                 locked_fields=_bulk_locked_fields(db, user))
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
+    result["dry_run"] = dry_run
+    if dry_run:
+        db.rollback()
+        return envelope(result, message="Preview — nothing saved yet: " + result["summary"])
     db.commit()
+    import logging
+    logging.getLogger("karnex.crm.employees").info(
+        "employees.bulk_upload by=%s mode=%s %s", user.id, mode, result["summary"])
     return envelope(result, message=result["summary"])
 
 

@@ -384,5 +384,9 @@ def test_every_numbering_path_uses_the_one_check():
     src = inspect.getsource(finance)
     assert '"/invoices/number-check"' in src
     assert src.index('"/invoices/number-check"') < src.index('@router.get("/invoices/{invoice_id}")')
-    assert "invoice_number = ensure_unique_invoice_number(db, invoice_number)" in inspect.getsource(
-        finance.create_invoice)
+    # 30 Nov 2026: the hand-raised invoice moved to services/manual_invoice (shared
+    # with the PO billing plan) — the one check is there now.
+    from services import manual_invoice
+    assert "create_manual_invoice" in inspect.getsource(finance.create_invoice)
+    assert "number = ensure_unique_invoice_number(db, number)" in inspect.getsource(
+        manual_invoice.create_manual_invoice)

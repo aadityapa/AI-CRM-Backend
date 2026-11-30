@@ -41,6 +41,8 @@ ACTIONS: dict[str, str] = {
     "user.password_reset": "Password reset by admin",
     "user.password_changed": "Password changed by the user",
     "user.portal_access": "Portal access changed",
+    "user.employee_linked": "Linked to an Employees record",
+    "user.employee_unlinked": "Unlinked from the Employees record",
     "user.deleted": "Account deleted",
     "role.created": "Role created",
     "role.updated": "Role edited",
@@ -58,7 +60,7 @@ ACTIONS: dict[str, str] = {
 ACTION_GROUPS: dict[str, tuple[str, ...]] = {
     "access": ("user.roles", "user.access_source", "user.tab_access", "user.template"),
     "account": ("user.created", "user.invited", "user.activated", "user.deactivated", "user.deleted",
-                "user.portal_access"),
+                "user.portal_access", "user.employee_linked", "user.employee_unlinked"),
     "security": ("user.password_reset", "user.password_changed"),
     "roles": ("role.created", "role.updated", "role.deleted", "role.members", "role.stages",
               "template.created", "template.updated", "template.deleted", "approval.rule"),

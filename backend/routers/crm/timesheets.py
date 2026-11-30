@@ -235,6 +235,9 @@ def create_timesheet(
     project = db.get(Project, body.project_id)
     if not project:
         raise HTTPException(status_code=400, detail="Project not found")
+    from services.billing_rules import SOW_TIMESHEET_REFUSAL, is_sow
+    if is_sow(project):
+        raise HTTPException(status_code=400, detail=SOW_TIMESHEET_REFUSAL)
     if not db.get(Employee, body.employee_id):
         raise HTTPException(status_code=400, detail="Employee not found")
     if body.project_employee_id is not None:

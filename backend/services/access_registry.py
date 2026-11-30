@@ -385,7 +385,8 @@ SUB_TABS: dict[str, dict[str, str]] = {
     # Applications and Training beside the first four.
     "my-workspace": {"home": "Home", "opportunities": "Open positions", "applications": "My applications",
                      "interviews": "AI interview reports", "training": "Training",
-                     "today": "Today", "tasks": "Tasks", "resume": "Resume", "history": "History"},
+                     "today": "Today", "tasks": "Tasks", "resume": "Resume", "history": "History",
+                     "referrals": "Refer a friend", "team": "My team (reporting managers)"},
     "branch-policy": {
         "policy": "Policy & Billing", "opportunities": "Opportunities", "projects": "Projects",
         "timesheets": "Timesheets", "invoices": "Invoices", "receipts": "Received Amount",

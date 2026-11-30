@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from crm_deps import CurrentUser, get_crm_db, get_current_user
-from models import EmployeeLeaveBalance, LeavePolicyType
+from models import Employee, EmployeeLeaveBalance, LeavePolicyType
 from schemas.common import envelope
 from services import users_admin as svc
 from services.employees import serialize_leave_balance
@@ -86,7 +86,28 @@ def me(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_
         from services.hiring_managers import is_hiring_manager
         return is_hiring_manager(user)
 
+    def _manages_people(db, user) -> bool:
+        """27 Nov 2026 — an employee login whose Employees record is the
+        reporting manager of active people gets My Team (two savepointed
+        reads; a failure never blocks a login)."""
+        try:
+            from services.employee_scope import employee_only
+            if not employee_only(user):
+                return False
+            from services.employee_team import is_manager
+            from services.panel_interviews import my_employee_ids
+            with db.begin_nested():
+                ids = my_employee_ids(db, user)
+                if not ids:
+                    return False
+                emp = db.get(Employee, ids[0])
+                return bool(emp) and is_manager(db, emp)
+        except Exception:  # noqa: BLE001
+            return False
+
     return envelope(data={
+        # 27 Nov 2026: a reporting manager's employee login shows "My team".
+        "manages_people": _manages_people(db, user),
         "id": user.id,
         "username": user.username,
         "full_name": user.full_name,

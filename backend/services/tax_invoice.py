@@ -318,6 +318,10 @@ class LineItem(BaseModel):
     #: Explicit amount from the billing engine (leave deduction applied).
     #: None = billing_hours × rate_per_hour.
     amount_override: float | None = None
+    #: The line as typed (30 Nov 2026) — an invoice raised by hand (no
+    #: timesheet: SOW / PO billing) prints what Finance wrote, never the
+    #: "Contract Staffing Service <employee> - <month>" timesheet wording.
+    description: str = ""
 
 
 class Buyer(BaseModel):
@@ -420,6 +424,8 @@ def service_cell(it: "LineItem", key: str, index: int) -> str:
     if key == "sno":
         return str(index)
     if key == "desc":
+        if getattr(it, "description", ""):
+            return it.description
         return line_description(it.employee_name, getattr(it, "service_month", None) or None)
     if key == "sac":
         return it.sac or default_sac()
@@ -1296,6 +1302,8 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
         # recomputed (24 Nov 2026: a 4-decimal qty drifted totals by rupees).
         if line.amount is not None:
             item.amount_override = num(line.amount)
+        if not getattr(invoice, "timesheet_id", None) and desc:
+            item.description = str(desc)
         if breakdown and idx == 0:
             item.monthly_cost = breakdown["monthly_cost"]
             item.leave_days = breakdown["leave_days"]

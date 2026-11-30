@@ -436,6 +436,8 @@ def _with_predicted(db, monthly: list[dict], period: Period, today: date,
     try:
         from services.revenue_forecast import month_prediction
         deployed = _deployed_rows(db, customer_id, project_id)
+        from services.po_billing_plan import forecast_rows as _sow_rows
+        deployed = deployed + _sow_rows(db, customer_id, project_id)   # 30 Nov 2026
     except Exception:  # noqa: BLE001 — a forecast must never blank the page
         logger.warning("predicted revenue for the billed page failed", exc_info=True)
         return monthly

@@ -187,6 +187,37 @@ def _titles_by_opportunity(db: Session, opp_ids) -> dict[int, str]:
 
 # ---------------------------------------------------------------- open roles
 
+def jd_files_for(db: Session, req_ids: list[int], opp_ids: list[int]) -> dict[tuple[str, int], list[dict]]:
+    """The JD files an employee may read on each position (27 Nov 2026, user ask:
+    "when they click Read the job description show the JD file added by RMG or
+    the customer"): RMG's `rmg_jd` attachments keyed by requirement id, the
+    customer's `customer_jd` attachments keyed by opportunity id — the same
+    files the ATS and the panel read. Two queries for the whole page. The file
+    name and url only (served by /api/crm-files, open to every CRM role)."""
+    from models import OpportunityAttachment, RequirementAttachment
+
+    out: dict[tuple[str, int], list[dict]] = {}
+    rids = sorted({i for i in req_ids if i})
+    oids = sorted({i for i in opp_ids if i})
+    if rids:
+        for a in db.execute(
+                select(RequirementAttachment)
+                .where(RequirementAttachment.requirement_id.in_(rids), RequirementAttachment.kind == "rmg_jd")
+                .order_by(RequirementAttachment.id.desc())).scalars().all():
+            if a.file_url:
+                out.setdefault(("req", a.requirement_id), []).append(
+                    {"name": a.file_name or "JD", "url": a.file_url, "by": "RMG"})
+    if oids:
+        for a in db.execute(
+                select(OpportunityAttachment)
+                .where(OpportunityAttachment.opportunity_id.in_(oids), OpportunityAttachment.kind == "customer_jd")
+                .order_by(OpportunityAttachment.id.desc())).scalars().all():
+            if a.file_url:
+                out.setdefault(("opp", a.opportunity_id), []).append(
+                    {"name": a.file_name or "JD", "url": a.file_url, "by": "Customer"})
+    return out
+
+
 def open_roles(db: Session, emp: Employee, resume_data: dict | None = None) -> dict:
     """Every live position — title + JD + skills only — with the person's fit and
     whether they applied. Best fit first, then newest."""
@@ -197,6 +228,11 @@ def open_roles(db: Session, emp: Employee, resume_data: dict | None = None) -> d
     items = careers._positions(db, rows, full=True)
     mine = {a["opportunity_id"]: a for a in applications(db, emp)}
     by_req = {r.id: r for r, _ in rows}
+    try:
+        files = jd_files_for(db, [r.id for r, _ in rows], [r.opportunity_id for r, _ in rows])
+    except Exception:  # noqa: BLE001 — a file list must never blank the page
+        log.warning("employee portal: JD files read failed", exc_info=True)
+        files = {}
     skills = person_skills(emp, resume_data)
     exp = float(emp.experience_years) if emp.experience_years is not None else None
     out = []
@@ -211,9 +247,20 @@ def open_roles(db: Session, emp: Employee, resume_data: dict | None = None) -> d
             # employee's Opportunities page (26 Nov 2026). Nothing else of the deal.
             "opportunity_id": opp_id,
             "title": it["title"] or "Open position",
+            "code": it.get("code"),
             "jd": it.get("jd") or "",
             "skills": it.get("skills") or [],
             "posted": it.get("posted"),
+            # 27 Nov 2026 (user ask): where the role is, how it works and the band —
+            # the careers page's own facts; still no customer, budget or rate.
+            "location": it.get("location") or "",
+            "cities": [c for c in (it.get("cities") or []) if c and c != "Other"],
+            "work_mode": it.get("work_mode") or "",
+            "experience": it.get("experience") or "",
+            "experience_min": it.get("experience_min"),
+            "experience_max": it.get("experience_max"),
+            "openings": it.get("openings"),
+            "jd_files": (files.get(("req", it["id"])) or []) + (files.get(("opp", opp_id)) or []),
             "fit": {"score": m.get("score"), "band": fit_band(m.get("score")),
                     "matched": m.get("matched") or [], "missing": m.get("missing") or []},
             "applied": ({"label": applied["label"], "state": applied["state"],

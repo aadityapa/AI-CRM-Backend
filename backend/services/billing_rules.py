@@ -398,10 +398,22 @@ def end_refusal(year: int, month: int, project=None, pe=None) -> str | None:
             f"{_MONTHS[last.month - 1]} {last.year}.")
 
 
+def is_sow(project) -> bool:
+    """PURE — a SOW project bills by milestone and owes no timesheets (0167)."""
+    return (getattr(project, "billing_model", None) or "TM") == "SOW"
+
+
+SOW_TIMESHEET_REFUSAL = ("This is a SOW project — it is billed by milestone, not by timesheet. "
+                         "Open the project ▸ Milestones to raise its invoices.")
+
+
 def owed_months(pe, project, today: date, start: date | None = None) -> list[tuple[int, int]]:
     """(year, month) pairs this assignment owes a timesheet for: from its start
     (`start`, else billing / onboarding date) — never before the data start —
-    through the earlier of today and its last working day. Oldest first."""
+    through the earlier of today and its last working day. Oldest first. A SOW
+    project owes none."""
+    if is_sow(project):
+        return []
     first = start or getattr(pe, "billing_date", None) or getattr(pe, "onboarding_date", None)
     if first is None:
         return []

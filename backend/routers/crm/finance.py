@@ -691,66 +691,25 @@ def create_po_from_project(project_id: int, body: ProjectCreatePOIn,
 @router.post("/invoices")
 def create_invoice(body: InvoiceCreate, db: Session = Depends(get_crm_db),
                    user: CurrentUser = Depends(INV_WRITE)):
-    get_project_or_404(db, body.project_id)
+    """A tax invoice raised by hand — no timesheet (30 Nov 2026: one module,
+    `services/manual_invoice`, shared with the PO billing plan). The number is
+    the one Finance types (blank = the next INV-YYYY-NNN, for older clients);
+    the lines say what the money is for — when lines are sent they decide the
+    sub-total; a bare `sub_total` becomes one line."""
+    from services.manual_invoice import clean_lines, create_manual_invoice
 
-    po = None
-    if body.po_id is not None:
-        po = get_po_or_404(db, body.po_id)
-        if _status_value(po.status) != POStatus.ACTIVE.value:
-            raise HTTPException(status_code=400, detail="PO is not active")
-        assert_po_allows_new_drawdown(po, action="create invoice")
-
-    invoice_number = (body.invoice_number or "").strip() or next_sequence_number(
-        db, Invoice, Invoice.invoice_number, "INV")
-    invoice_number = ensure_unique_invoice_number(db, invoice_number)
-
-    # Line items: amounts are always computed server-side as qty x rate.
-    # sub_total precedence: explicit body.sub_total, else the sum of line amounts.
-    line_rows: list[InvoiceLine] = []
-    lines_total = Decimal("0")
-    for i, line in enumerate(body.lines or [], start=1):
-        amount = (line.qty * line.rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        lines_total += amount
-        line_rows.append(InvoiceLine(s_no=i, description=line.description,
-                                     qty=line.qty, rate=line.rate, amount=amount))
-    if body.sub_total is not None:
-        sub_total = body.sub_total
-    elif line_rows:
-        sub_total = lines_total
-    else:
-        raise HTTPException(status_code=400,
-                            detail="Provide either sub_total or at least one line item")
-    if sub_total <= 0:
-        raise HTTPException(status_code=400, detail="sub_total must be positive")
-
-    tax_amount, grand_total, _gst = karnex_gst_tax_and_grand(
-        db, po=po, project_id=body.project_id, lines=line_rows, sub_total=sub_total,
+    po = get_po_or_404(db, body.po_id) if body.po_id is not None else None
+    lines = clean_lines([ln.model_dump() for ln in (body.lines or [])])
+    invoice = create_manual_invoice(
+        db, project_id=body.project_id, po=po, invoice_number=body.invoice_number,
+        invoice_date=body.invoice_date, due_date=body.due_date, lines=lines,
+        sub_total=body.sub_total, user_id=user.id, round_off=bool(body.round_off),
+        require_number=False,
     )
-
-    ensure_po_covers(po, po_draw_amount(sub_total))   # base value, not incl. GST
-
-    invoice = Invoice(
-        invoice_number=invoice_number,
-        po_id=body.po_id,
-        project_id=body.project_id,
-        invoice_date=body.invoice_date,
-        due_date=body.due_date,
-        sub_total=sub_total,
-        tax_amount=tax_amount,
-        grand_total=grand_total,
-        paid_amount=Decimal("0"),
-        balance_amount=grand_total,
-        payment_status=PaymentStatus.UNPAID,
-        lines=line_rows,
-    )
-    db.add(invoice)
-    db.flush()
-    from services.invoice_parties import freeze as freeze_parties
-    freeze_parties(db, invoice)          # 0143 — the address of the day stays on it
-    consume_po_for_invoice(db, invoice, po, user.id)
     db.commit()
     db.refresh(invoice)
-    return envelope(serialize_invoice(invoice, detail=True, db=db), "Invoice created")
+    return envelope(serialize_invoice(invoice, detail=True, db=db),
+                    f"Invoice {invoice.invoice_number} created")
 
 
 @router.get("/invoices")
@@ -1747,7 +1706,7 @@ def record_tds(invoice_id: int, body: TdsCreateIn, db: Session = Depends(get_crm
     invoice_approval.require_payment_open(invoice)
     from services import tds as tds_svc
     figures = tds_svc.work_out(invoice, rate=body.tds_rate, base=body.tds_base,
-                               amount=body.tds_amount)
+                               amount=body.tds_amount, received=body.received_amount)
     record = tds_svc.book(db, invoice, figures, section=body.section, user_id=user.id)
     db.commit()
     db.refresh(record)

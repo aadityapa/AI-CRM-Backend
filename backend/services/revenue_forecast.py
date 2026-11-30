@@ -28,6 +28,17 @@ def month_prediction(deployed: list[dict], m: Month) -> dict:
     without_release = 0.0
     people, customers, projects, releasing = set(), set(), set(), []
     for d in deployed:
+        # 30 Nov 2026: a SOW / PO billing-plan row (no team) — its planned amount.
+        if d.get("sow") is not None:
+            v = float(d["sow"].get(m.key, 0) or 0)
+            if v:
+                amount += v
+                without_release += v
+                if d.get("customer_id"):
+                    customers.add(d["customer_id"])
+                if d.get("project_id"):
+                    projects.add(d["project_id"])
+            continue
         # 6 Nov 2026: the rate in force in THAT month (rate history), not today's.
         frac = _overlap_fraction(d["start"], plan_end(d), m)
         without_release += monthly_value_in(d, d["start"], d.get("exit"), m)

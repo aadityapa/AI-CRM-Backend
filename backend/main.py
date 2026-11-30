@@ -275,7 +275,10 @@ def load_env() -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip())
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]  # KEY='x' / KEY="x" (systemd EnvironmentFile style)
+        os.environ.setdefault(key.strip(), value)
 
 
 load_env()
@@ -2204,7 +2207,19 @@ def _runtime_config_checks() -> dict:
             for p in ("default", "question", "eval", "tts", "transcribe", "ats")
         ),
         "openai_keys": _openai_keys_status(),
+        "media_storage": _media_storage_status(),
     }
+
+
+def _media_storage_status() -> dict:
+    """Which recording store is in force (driver + durable), never the bucket name."""
+    try:
+        from services.media_storage import storage_health
+
+        health = storage_health()
+        return {"backend": health.get("backend", ""), "durable": bool(health.get("durable"))}
+    except Exception as exc:  # pragma: no cover - a broken driver must not break /readyz
+        return {"backend": "unknown", "durable": False, "error": type(exc).__name__}
 
 
 def _effective_report_code() -> str:

@@ -78,6 +78,7 @@ def project_out(p: Project) -> dict:
         "initial_no_billing_qty": p.initial_no_billing_qty,
         "initial_no_billing_period": p.initial_no_billing_period,
         "status": getattr(p.status, "value", p.status),
+        "billing_model": getattr(p, "billing_model", None) or "TM",
         "end_date": p.end_date.isoformat() if getattr(p, "end_date", None) else None,
         "closure": closure_out(p),
         "created_at": p.created_at.isoformat() if p.created_at else None,

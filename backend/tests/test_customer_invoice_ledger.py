@@ -1,0 +1,77 @@
+"""Customer Ledger by invoice date — one line per tax invoice (27 Nov 2026).
+
+Run:  cd backend && python -m pytest tests/test_customer_invoice_ledger.py -q
+"""
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from fastapi import HTTPException
+
+from tests.test_branch_wise_finance import book  # noqa: F401 — the VISTEON book (3 invoices, 1 payment)
+from models import Invoice, TdsRecord
+from services import customer_invoice_ledger as svc
+
+TODAY = date(2026, 10, 15)
+
+
+def test_gst_split_follows_the_buyers_state_and_a_typed_override():
+    assert svc.gst_split(18, True) == {"cgst": Decimal("9.00"), "sgst": Decimal("9.00"), "igst": Decimal("0"), "gst_type": "intra"}
+    assert svc.gst_split(18, False)["igst"] == Decimal("18") and svc.gst_split(18, False)["gst_type"] == "inter"
+    assert svc.gst_split(18, None)["gst_type"] == "unknown"
+    ov = svc.gst_split(18, True, {"cgst": 0, "sgst": 0, "igst": 18})
+    assert ov["gst_type"] == "inter" and ov["igst"] == Decimal("18")
+
+
+def test_period_bounds_follow_the_indian_fy():
+    assert svc.period_bounds("fy", date(2026, 11, 27)) == (date(2026, 4, 1), date(2027, 3, 31))
+    assert svc.period_bounds("fy", date(2026, 2, 1)) == (date(2025, 4, 1), date(2026, 3, 31))
+    assert svc.period_bounds("quarter", date(2026, 11, 27)) == (date(2026, 10, 1), date(2026, 12, 31))
+    assert svc.period_bounds("quarter", date(2027, 2, 1)) == (date(2027, 1, 1), date(2027, 3, 31))
+    assert svc.period_bounds("month", date(2026, 2, 10)) == (date(2026, 2, 1), date(2026, 2, 28))
+    with pytest.raises(HTTPException):
+        svc.period_bounds("week", date(2026, 1, 1))
+
+
+def test_the_ledger_lines_tie_up(book):
+    s = book[0]
+    paid = s.query(Invoice).filter(Invoice.invoice_number == "INV-P").one()
+    paid.paid_amount, paid.balance_amount = Decimal("40000"), Decimal("60000")
+    paid.tax_amount, paid.grand_total, paid.buyer_state_code = Decimal("18000"), Decimal("118000"), "27"
+    paid.balance_amount = Decimal("78000")
+    s.add(TdsRecord(invoice_id=paid.id, tds_amount=Decimal("10000"), tds_paid=Decimal("4000"),
+                    tds_balance=Decimal("6000"), tds_status="Partially_Paid", tds_rate=Decimal("10")))
+    paid.tds_deducted = Decimal("10000"); paid.balance_amount = Decimal("68000")
+    s.commit()
+
+    f = svc.LedgerFilters(date_from=date(2026, 9, 1), date_to=date(2026, 9, 30))
+    rep = svc.ledger(s, f, today=TODAY)
+    assert rep["total"] == 3 and rep["opening"]["invoices"] == 0
+    line = next(r for r in rep["rows"] if r["invoice_number"] == "INV-P")
+    assert line["basic"] == 100000 and line["cgst"] == 9000 and line["sgst"] == 9000 and line["gst_type"] == "intra"
+    assert line["received"] == 40000 and line["received_on"] == "2026-09-20"
+    assert line["tds_deducted"] == 10000 and line["tds_received"] == 4000 and line["tds_pending"] == 6000
+    assert line["balance"] == 68000 and line["status_key"] == "overdue" and line["days_late"] == 14
+    assert line["branch"] == "Pune"
+    t = rep["totals"]
+    assert t["grand_total"] == 188000 and t["received"] == 40000 and t["balance"] == 138000
+    assert rep["closing_balance"] == 138000
+
+    # Opening balance: a window after the invoices carries what is still open.
+    later = svc.ledger(s, svc.LedgerFilters(date_from=date(2026, 10, 1), date_to=date(2026, 10, 31)), today=TODAY)
+    assert later["total"] == 0 and later["opening"]["balance"] == 138000 and later["closing_balance"] == 138000
+
+    # Filters: branch 0 = no branch on record; TDS pending; search by number; GST type.
+    assert [r["invoice_number"] for r in svc.ledger(s, svc.LedgerFilters(branch_id=0), today=TODAY)["rows"]] == ["INV-N"]
+    assert [r["invoice_number"] for r in svc.ledger(s, svc.LedgerFilters(tds="pending"), today=TODAY)["rows"]] == ["INV-P"]
+    assert svc.ledger(s, svc.LedgerFilters(search="inv-b"), today=TODAY)["total"] == 1
+    assert svc.ledger(s, svc.LedgerFilters(gst_type="intra"), today=TODAY)["total"] == 1
+    assert svc.ledger(s, svc.LedgerFilters(amount_min=Decimal("100000")), today=TODAY)["total"] == 1
+    grouped = svc.ledger(s, svc.LedgerFilters(), today=TODAY, group_by="branch")
+    assert [g["label"] for g in grouped["groups"]] == ["Pune", "Bengaluru", "No branch on record"]
+    assert rep["options"]["branches"][-1] == {"id": 0, "name": "No branch on record"}
+    csv_text = svc.to_csv(rep["rows"])
+    assert csv_text.splitlines()[0].startswith("Invoice Date,Invoice No.,Customer")
+    assert len(svc.to_xlsx(svc.ledger(s, f, today=TODAY, export=True), "Customer Ledger — VISTEON")) > 2000

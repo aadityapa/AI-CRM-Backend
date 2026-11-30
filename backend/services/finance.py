@@ -1251,9 +1251,13 @@ def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None
         breakdown = data.get("billing")
         for idx, l in enumerate(invoice.lines):
             row = serialize_invoice_line(l, sac_code=sac_code)
-            emp = employee_from_line_description(l.description)
-            mon = ts_month or month_from_line_description(l.description)
-            row["description"] = tax_line_description(emp, mon)
+            if invoice.timesheet_id:
+                emp = employee_from_line_description(l.description)
+                mon = ts_month or month_from_line_description(l.description)
+                row["description"] = tax_line_description(emp, mon)
+            # 30 Nov 2026: an invoice raised by hand (SOW / PO billing) keeps
+            # the line exactly as Finance typed it.
+            row["typed"] = not invoice.timesheet_id
             if breakdown and idx == 0:
                 row["period_label"] = breakdown.get("period_label")
                 row["monthly_cost"] = breakdown.get("monthly_cost")

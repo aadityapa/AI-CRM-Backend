@@ -137,6 +137,8 @@ class InvoiceCreate(BaseModel):
     tax_amount: Decimal | None = Field(default=None, ge=0)
     inter_state: bool = False
     lines: list[InvoiceLineIn] | None = None
+    #: Round the grand total to the rupee (30 Nov 2026).
+    round_off: bool = False
 
 
 class InvoiceUpdate(BaseModel):
@@ -188,8 +190,10 @@ class TdsCreateIn(BaseModel):
     tds_amount: Decimal | None = Field(default=None, gt=0)
     #: Percent the customer deducted (16 Oct 2026) — wins over tds_amount.
     tds_rate: Decimal | None = Field(default=None, gt=0, le=30)
-    #: "taxable" (before GST, default) | "total".
+    #: "taxable" (before GST, default) | "total" | "received" (30 Nov 2026).
     tds_base: str | None = Field(default=None, max_length=16)
+    #: With tds_base "received": what the customer paid for this invoice.
+    received_amount: Decimal | None = Field(default=None, gt=0)
     section: str | None = Field(default=None, max_length=16)
 
 

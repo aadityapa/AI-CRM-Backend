@@ -266,6 +266,14 @@ EVENTS: list[dict] = [
                     "Karnex employee applies from My Workspace with their Karnex resume. They wait at "
                     "Sourcing, already interested, marked Internal.",
      "default_roles": ["TA"]},
+    # My Workspace (27 Nov 2026): an employee refers a friend.
+    {"event": "employee.referral",
+     "label": "Employee referred a friend (My Workspace)",
+     "description": "Sent to the position's TAs (every TA when none is assigned, or when no position was "
+                    "picked) when a Karnex employee refers someone from My Workspace. With a position the "
+                    "friend waits at Sourcing, already interested; without one they are in Candidates / the "
+                    "Talent Pool.",
+     "default_roles": ["TA"]},
     {"event": "careers.general_application",
      "label": "Résumé sent from the careers page (no position)",
      "description": "Sent to TA when someone sends a résumé from the careers page without picking a "

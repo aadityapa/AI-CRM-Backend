@@ -520,10 +520,12 @@ def normalise_ctc_details(details: dict | None) -> dict:
     return out
 
 
-VIA_TAG = {"careers": "[careers]", "apply_link": "[apply_link]", "employee": "[employee]"}
+VIA_TAG = {"careers": "[careers]", "apply_link": "[apply_link]", "employee": "[employee]",
+           "referral": "[referral]"}
 #: Where each door is, in words (25 Nov 2026: an employee applies from My Workspace).
 VIA_WHERE = {"careers": "the Karnex careers page", "apply_link": "the position's application link",
-             "employee": "My Workspace (an internal employee)"}
+             "employee": "My Workspace (an internal employee)",
+             "referral": "an employee referral (My Workspace)"}
 
 
 def mark_interested(db: Session, profile: CandidateProfile | None, via: str, channel: str = "") -> bool:

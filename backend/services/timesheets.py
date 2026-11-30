@@ -2649,6 +2649,9 @@ def _due_rows(db: Session, month: int, year: int) -> list[dict]:
             continue
         if month_after_end(year, month, db.get(Project, pe.project_id), pe):
             continue
+        from services.billing_rules import is_sow
+        if is_sow(db.get(Project, pe.project_id)):
+            continue  # billed by milestone — no timesheet owed (0167)
         ts = db.execute(
             select(Timesheet).where(
                 Timesheet.project_id == pe.project_id,

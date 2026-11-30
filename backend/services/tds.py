@@ -30,14 +30,25 @@ def _d(v) -> Decimal:
     return Decimal(str(v or 0)).quantize(TWO)
 
 
-def work_out(invoice: Invoice, *, rate=None, base: str | None = None, amount=None) -> dict:
-    """PURE (the invoice is only read). {rate, base, base_amount, amount}.
+#: Third way (30 Nov 2026, Finance ask): Finance types what the customer
+#: actually paid for this invoice; the TDS is what is left of the open balance.
+RECEIVED_BASE = "received"
 
-    A rate wins over a typed amount; with neither, the Settings default rate
-    on the taxable value. 400 on a bad rate / base / amount."""
+
+def work_out(invoice: Invoice, *, rate=None, base: str | None = None, amount=None,
+             received=None) -> dict:
+    """PURE (the invoice is only read). {rate, base, base_amount, amount, received}.
+
+    base "received": the TDS = open balance − the amount received (typed by
+    Finance); `base_amount` is that received amount and the rate stays None.
+    Otherwise a rate wins over a typed amount; with neither, the Settings
+    default rate on the taxable value. 400 on a bad rate / base / amount."""
     base = (base or "taxable").lower()
+    if base == RECEIVED_BASE:
+        return received_split(invoice, received)
     if base not in tax.TDS_BASES:
-        raise HTTPException(status_code=400, detail="TDS base must be 'taxable' (before GST) or 'total'")
+        raise HTTPException(status_code=400,
+                            detail="TDS base must be 'taxable' (before GST), 'total' or 'received'")
     if rate is not None:
         r = Decimal(str(rate))
         if r <= 0 or r > MAX_RATE:
@@ -53,6 +64,33 @@ def work_out(invoice: Invoice, *, rate=None, base: str | None = None, amount=Non
     r = tax.default_tds_rate()
     base_amt, amt = tax.tds_on(invoice, r, base)
     return {"rate": _d(r), "base": base, "base_amount": base_amt, "amount": amt}
+
+
+def received_split(invoice: Invoice, received) -> dict:
+    """PURE. The customer paid `received` for this invoice and withheld the rest
+    of the open balance as TDS. 400 when nothing was typed, it is not less than
+    the open balance (then there is no TDS — choose "No TDS"). Any other amount
+    is accepted as typed (user rule, 30 Nov 2026 — the old 30 % "part payment"
+    refusal is gone): whatever is left of the open balance is the TDS."""
+    num = invoice.invoice_number or f"#{invoice.id}"
+    if received is None:
+        raise HTTPException(status_code=400, detail=f"Type the amount received for {num}")
+    got = _d(received)
+    open_bal = _d(invoice.balance_amount)
+    if got <= 0:
+        raise HTTPException(status_code=400, detail=f"The amount received for {num} must be more than zero")
+    if got >= open_bal:
+        raise HTTPException(status_code=400,
+                            detail=f"{float(got):,.2f} received pays the whole open balance of {num} — "
+                                   "nothing was withheld, choose No TDS")
+    amt = (open_bal - got).quantize(TWO)
+    return {"rate": None, "base": RECEIVED_BASE, "base_amount": got, "amount": amt, "received": got}
+
+
+def implied_rate(amount, sub_total) -> Decimal | None:
+    """PURE. TDS as a % of the value before GST (for display)."""
+    sub = _d(sub_total)
+    return (_d(amount) * 100 / sub).quantize(TWO) if sub > 0 else None
 
 
 def book(db, invoice: Invoice, figures: dict, *, section: str | None = None,

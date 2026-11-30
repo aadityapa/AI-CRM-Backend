@@ -98,6 +98,10 @@ class Project(Base):
     closed_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
     closed_by = sa.Column(sa.Integer, sa.ForeignKey(USERS_FK), nullable=True)
     created_at = sa.Column(sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False)
+    #: How the project bills (0167, 30 Nov 2026): "TM" = time & material, from
+    #: approved timesheets; "SOW" = statement of work, by milestone — no
+    #: timesheets, each milestone is invoiced (services/project_milestones.py).
+    billing_model = sa.Column(sa.String(8), nullable=False, server_default="TM")
 
     employees = relationship("ProjectEmployee", back_populates="project", cascade="all, delete-orphan")
     communication_matrix = relationship("ProjectCommunicationMatrix", back_populates="project",

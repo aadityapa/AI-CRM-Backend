@@ -331,6 +331,9 @@ def _finance(db: Session, period: Period, today: date,
     payments = _payments_in_window(db, period.start, period.end, customer_id, scoped,
                                    branch_id=branch_id if not project_id else None)
     deployed = _deployed_rows(db, customer_id, scoped)
+    # 30 Nov 2026: SOW / PO billing-plan rows join the forecast (no team behind them).
+    from services.po_billing_plan import forecast_rows as _sow_rows
+    forecast_base = deployed + _safe(lambda: _sow_rows(db, customer_id, scoped), [], "sow plan")
 
     # 4 Nov 2026: predicted revenue (deployed team × rate up to the planned
     # release), TDS and company expenses ride on the same month rows.
@@ -355,7 +358,7 @@ def _finance(db: Session, period: Period, today: date,
         future = m.start > today
         spent = exp_month.get(m.key, 0.0)
         # Every month (past ones too): what the deployed team should have billed.
-        pred = month_prediction(deployed, m)
+        pred = month_prediction(forecast_base, m)
         predicted = round(pred["amount"], 2)
         monthly.append({
             **money.get(m.key, {}),
@@ -395,7 +398,7 @@ def _finance(db: Session, period: Period, today: date,
     net = net_figures(billed_total, cost_total, sum(r["expenses"] for r in monthly))
     net["by_category"] = by_category(exp_rows)
     billed_by_month = {r["key"]: r["billed"] for r in monthly}
-    forecast = _safe(lambda: predicted_trend(deployed, today, billed_by_month), None, "forecast")
+    forecast = _safe(lambda: predicted_trend(forecast_base, today, billed_by_month), None, "forecast")
     tds = _safe(lambda: _tds_summary(db, period, today, customer_id, scoped), None, "tds")
 
     by_type = rep["dimensions"]["by_type"]

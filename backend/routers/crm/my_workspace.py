@@ -19,26 +19,27 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from crm_deps import CurrentUser, gated_read, gated_write, get_crm_db
 from models import Employee
-from routers.crm.bench import DOCX, ResumeIn, file_response
+from routers.crm.bench import DOCX, ResumeIn, TaskIn, TaskUpdate, file_response
 from schemas.common import envelope
 from services import bench_desk as svc
 from services import employee_portal as portal
 from services import employee_resume as resume
-from services.panel_interviews import my_employee_ids
+from services.panel_interviews import link_login, my_employee_ids
 
 router = APIRouter(prefix="/api/my-workspace", tags=["CRM: My Workspace (employee)"])
 
 TAB = "my-workspace"
 READ = gated_read(TAB)
 WRITE = gated_write(TAB)
-NOT_LINKED = ("Your login is not linked to an Employees record yet — ask HR to add your official "
-              "email to your Employees record (or link the login there).")
+NOT_LINKED = ("Your login is not linked to an Employees record yet. Ask HR / Admin to open Access Control ▸ "
+              "Users ▸ Manage ▸ \"Employees record\" and link (or create) your record — or to put this "
+              "login's email on your Employees record.")
 
 
 class ActivityIn(BaseModel):
@@ -58,7 +59,15 @@ def _me(db: Session, user) -> Employee:
         raise HTTPException(status_code=404, detail=NOT_LINKED)
     emps = [db.get(Employee, i) for i in ids]
     linked = [e for e in emps if e and e.user_id == getattr(user, "id", None)]
-    return (linked or [e for e in emps if e])[0]
+    emp = (linked or [e for e in emps if e])[0]
+    # A match by email becomes a link by id (27 Nov 2026) — committed on its own so
+    # a read-only request still records it and a later failure never undoes it.
+    if not linked and link_login(db, emp, user):
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+    return emp
 
 
 #: Never in the person's own view: billing, and the desk's internal filing.
@@ -87,9 +96,12 @@ def my_workspace(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(
     r = resume.load(db, emp)
     person["resume"] = {"percent": r["completeness"]["percent"], "missing": r["completeness"]["missing"],
                         "saved": r["saved"], "updated_at": r["updated_at"]}
+    from services import employee_team
     return envelope(data=person, meta={"linked": True, "today": today.isoformat(),
                                        "back_days": svc.ACTIVITY_BACK_DAYS,
-                                       "earliest": (today - timedelta(days=svc.ACTIVITY_BACK_DAYS)).isoformat()})
+                                       "earliest": (today - timedelta(days=svc.ACTIVITY_BACK_DAYS)).isoformat(),
+                                       # 27 Nov 2026: a reporting manager gets My Team.
+                                       "is_manager": employee_team.is_manager(db, emp)})
 
 
 @router.put("/activity/{day}")
@@ -192,3 +204,190 @@ def my_resume_docx(db: Session = Depends(get_crm_db), user: CurrentUser = Depend
 def my_resume_pdf(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
     data = resume.load(db, _me(db, user))["data"]
     return file_response(resume.render_pdf(data), data.get("name"), "pdf", "application/pdf")
+
+
+# ---------------------------------------------------- 27 Nov 2026: my own history + refer a friend
+# services/employee_career.py · services/employee_referrals.py
+
+class CareerEntryIn(BaseModel):
+    kind: str = "project"
+    title: str = Field(max_length=200)
+    organisation: str | None = Field(default=None, max_length=200)
+    role: str | None = Field(default=None, max_length=160)
+    location: str | None = Field(default=None, max_length=120)
+    start_date: str | None = None
+    end_date: str | None = None
+    is_current: bool = False
+    description: str | None = Field(default=None, max_length=4000)
+    skills: list[str] | str | None = None
+
+
+class CareerEntryPatch(BaseModel):
+    kind: str | None = None
+    title: str | None = Field(default=None, max_length=200)
+    organisation: str | None = Field(default=None, max_length=200)
+    role: str | None = Field(default=None, max_length=160)
+    location: str | None = Field(default=None, max_length=120)
+    start_date: str | None = None
+    end_date: str | None = None
+    is_current: bool | None = None
+    description: str | None = Field(default=None, max_length=4000)
+    skills: list[str] | str | None = None
+
+
+@router.get("/history")
+def my_history(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    """Karnex project history (system-made, read-only here) + the entries the
+    person wrote about themselves (`entries`, editable)."""
+    from services import employee_career
+    emp = _me(db, user)
+    person = _private(svc.person(db, emp.id, svc.today_ist()))
+    return envelope(data={"timeline": person.get("timeline") or [],
+                          "entries": employee_career.list_entries(db, emp.id),
+                          "kinds": [{"key": k, "label": v} for k, v in employee_career.KIND_LABELS.items()]},
+                    meta={"max_entries": employee_career.MAX_ENTRIES})
+
+
+@router.post("/history")
+def my_history_add(payload: CareerEntryIn, db: Session = Depends(get_crm_db),
+                   user: CurrentUser = Depends(WRITE)):
+    from services import employee_career
+    emp = _me(db, user)
+    row = employee_career.create_entry(db, emp.id, payload.model_dump(), user)
+    db.commit()
+    return envelope(data=employee_career.serialize(row), message="Added to your history")
+
+
+@router.put("/history/{entry_id}")
+def my_history_edit(entry_id: int, payload: CareerEntryPatch, db: Session = Depends(get_crm_db),
+                    user: CurrentUser = Depends(WRITE)):
+    from services import employee_career
+    emp = _me(db, user)
+    row = employee_career.get_entry(db, entry_id, employee_id=emp.id)
+    employee_career.update_entry(db, row, payload.model_dump(exclude_unset=True), user)
+    db.commit()
+    return envelope(data=employee_career.serialize(row), message="Saved")
+
+
+@router.delete("/history/{entry_id}")
+def my_history_delete(entry_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    from services import employee_career
+    emp = _me(db, user)
+    row = employee_career.get_entry(db, entry_id, employee_id=emp.id)
+    employee_career.delete_entry(db, row)
+    db.commit()
+    return envelope(data={"id": entry_id}, message="Removed")
+
+
+@router.get("/referrals")
+def my_referrals(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import employee_referrals
+    emp = _me(db, user)
+    rows = employee_referrals.list_referrals(db, emp)
+    roles = portal.open_roles(db, emp, None)["roles"]
+    return envelope(data=rows, meta={"counts": employee_referrals.referral_counts(db, emp),
+                                     "positions": [{"id": r["id"], "title": r["title"], "location": r["location"],
+                                                    "experience": r["experience"]} for r in roles]})
+
+
+@router.post("/referrals")
+def my_refer(
+    friend_name: str = Form(..., max_length=200),
+    friend_email: str = Form(..., max_length=255),
+    friend_phone: str = Form("", max_length=32),
+    requirement_id: int | None = Form(None),
+    note: str = Form("", max_length=1000),
+    experience: str = Form("", max_length=64),
+    current_location: str = Form("", max_length=120),
+    file: UploadFile | None = File(None),
+    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE),
+):
+    from services import careers, employee_referrals
+    from services.crm_common import save_upload_hashed
+    emp = _me(db, user)
+    url = sha = None
+    size = None
+    if file is not None and (file.filename or "").strip():
+        filename = (file.filename or "").lower()
+        if not any(filename.endswith(ext) for ext in careers.ALLOWED_EXT):
+            raise HTTPException(status_code=400, detail="The resume must be a PDF or Word file.")
+        url, sha, size = save_upload_hashed(file, "resumes")
+        if int(size or 0) > careers.MAX_RESUME_BYTES:
+            raise HTTPException(status_code=400, detail="The resume is larger than 10 MB.")
+    out = employee_referrals.refer(db, emp, user, name=friend_name, email=friend_email, phone=friend_phone,
+                                   note=note, requirement_id=requirement_id or None, file_url=url,
+                                   file_sha256=sha, file_size=size, experience=experience,
+                                   current_location=current_location)
+    return envelope(data=out, message=f"Thank you — {out['friend_name']} is with TA now")
+
+
+# ---------------------------------------------------- 27 Nov 2026: My Team (reporting managers)
+# services/employee_team.py — the people whose Employees record names this
+# person as reporting manager (and their people): their tracking, tasks, log.
+
+
+@router.get("/team")
+def my_team(search: str = "", flag: str = "", db: Session = Depends(get_crm_db),
+            user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    emp = _me(db, user)
+    return envelope(data=employee_team.team(db, emp, search=search, flag=flag))
+
+
+@router.get("/team/{employee_id}")
+def my_team_member(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    emp = _me(db, user)
+    return envelope(data=employee_team.member_detail(db, emp, employee_id))
+
+
+@router.get("/team/{employee_id}/resume")
+def my_team_member_resume(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    emp = _me(db, user)
+    member = employee_team.member(db, emp, employee_id)
+    return envelope(data=resume.load(db, member))
+
+
+@router.get("/team/{employee_id}/resume.docx")
+def my_team_member_resume_docx(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    data = resume.load(db, employee_team.member(db, _me(db, user), employee_id))["data"]
+    return file_response(resume.render_docx(data), data.get("name"), "docx", DOCX)
+
+
+@router.get("/team/{employee_id}/resume.pdf")
+def my_team_member_resume_pdf(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    data = resume.load(db, employee_team.member(db, _me(db, user), employee_id))["data"]
+    return file_response(resume.render_pdf(data), data.get("name"), "pdf", "application/pdf")
+
+
+@router.post("/team/{employee_id}/tasks")
+def my_team_assign(employee_id: int, payload: TaskIn, db: Session = Depends(get_crm_db),
+                   user: CurrentUser = Depends(WRITE)):
+    from services import employee_team
+    emp = _me(db, user)
+    t = employee_team.assign_task(db, emp, employee_id, user, title=payload.title, details=payload.details,
+                                  priority=payload.priority, due_date=payload.due_date)
+    db.commit()
+    return envelope(data=svc.task_out(t), message="Task assigned")
+
+
+@router.put("/team/tasks/{task_id}")
+def my_team_task_edit(task_id: int, payload: TaskUpdate, db: Session = Depends(get_crm_db),
+                      user: CurrentUser = Depends(WRITE)):
+    from services import employee_team
+    emp = _me(db, user)
+    t = employee_team.change_task(db, emp, task_id, user, **payload.model_dump(exclude_unset=True))
+    db.commit()
+    return envelope(data=svc.task_out(t), message="Task updated")
+
+
+@router.delete("/team/tasks/{task_id}")
+def my_team_task_delete(task_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    from services import employee_team
+    emp = _me(db, user)
+    employee_team.remove_task(db, emp, task_id)
+    db.commit()
+    return envelope(data={"id": task_id}, message="Task removed")

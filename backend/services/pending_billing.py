@@ -42,6 +42,9 @@ STAGES: tuple[tuple[str, str, str], ...] = (
     ("to_raise", "Approved — Proforma to raise", "GM"),
     ("returned", "Proforma returned by Finance", "GM"),
     ("proforma", "Proforma — tax invoice to issue", "Finance"),
+    # 30 Nov 2026 — SOW / PO billing: a billing-plan row due this month or
+    # before with no invoice yet (no timesheet behind it).
+    ("sow_to_raise", "Milestone — invoice to raise", "Finance"),
 )
 STAGE_KEYS = tuple(k for k, _, _ in STAGES)
 STAGE_LABELS = {k: lbl for k, lbl, _ in STAGES}
@@ -473,6 +476,28 @@ def collect_rows(db: Session, *, today: date | None = None) -> list[dict]:
                          "since": month_end(y, m) + timedelta(days=1), "by_id": None,
                          "note": None, "amount": None, "project_employee_id": pe.id})
 
+    # 4 — SOW / PO billing-plan rows due this month or earlier (30 Nov 2026).
+    try:
+        with db.begin_nested():
+            from services.po_billing_plan import due_rows
+            plan_rows = due_rows(db, today)
+    except Exception:  # noqa: BLE001 — a DB before 0166 simply has none
+        plan_rows = []
+    for item, po in plan_rows:
+        pid = item.project_id
+        if pid is None and po is not None:
+            alloc = [a.project_id for a in (po.allocations or [])]
+            pid = alloc[0] if len(alloc) == 1 else None
+        d = item.planned_date
+        rows.append({**base(pid, None, po=po, year=d.year, month=d.month),
+                     "timesheet_id": None, "timesheet_status": None, "period_label": None,
+                     "hours": None, "billable_days": None, "stage": "sow_to_raise",
+                     "since": d, "by_id": None, "note": item.description,
+                     "amount": float(item.amount or 0), "sub_total": float(item.amount or 0),
+                     "po_id": po.id if po is not None else None,
+                     "po_number": po.po_number if po is not None else None,
+                     "plan_item_id": item.id, "project_id": pid})
+
     names = _user_names(db, user_ids)
     for r in rows:
         r["stage_label"] = STAGE_LABELS[r["stage"]]
@@ -484,7 +509,8 @@ def collect_rows(db: Session, *, today: date | None = None) -> list[dict]:
         r["since"] = since.isoformat() if hasattr(since, "isoformat") else None
         r["since_label"] = (since.date() if isinstance(since, datetime) else since).strftime("%d %b %Y") \
             if since else None
-        r["key"] = (f"pi:{r['invoice_id']}" if r.get("invoice_id")
+        r["key"] = (f"plan:{r['plan_item_id']}" if r.get("plan_item_id")
+                    else f"pi:{r['invoice_id']}" if r.get("invoice_id")
                     else f"ts:{r['timesheet_id']}" if r.get("timesheet_id")
                     else f"pe:{r.get('project_employee_id')}:{r.get('month')}")
     return rows

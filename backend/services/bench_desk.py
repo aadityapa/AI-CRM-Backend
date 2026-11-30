@@ -120,7 +120,11 @@ def bench_periods(joined: date | None, assignments: list[tuple[date | None, date
         if e is None:
             cursor = None
             break
-        cursor = e + timedelta(days=1)
+        # Never move the cursor back before joining (a project that ended before
+        # Karnex — e.g. one the person recorded themselves — must not open a
+        # "bench" period before they joined).
+        nxt = e + timedelta(days=1)
+        cursor = nxt if cursor is None or nxt > cursor else cursor
     if cursor is not None and cursor <= today:
         out.append({"start": cursor, "end": None, "days": (today - cursor).days + 1})
     elif not merged and joined and joined <= today:
@@ -214,6 +218,44 @@ def _assignments(db: Session, ids: list[int]) -> dict[int, list[dict]]:
             "exited": bool(pe.is_exit), "active": bool(pe.is_active),
         })
     return out
+
+
+def _own_projects(db: Session, ids: list[int]) -> dict[int, list[dict]]:
+    """28 Nov 2026 — the projects the person recorded themselves in My Workspace ▸
+    My history (`employee_career_entries`, kind "project", with a start date).
+
+    Reported: Avinash added "Harman_Project, Apr 2021 – Dec 2025" and still read
+    "5.6 years on the bench" — the bench was worked out from Karnex project
+    assignments only. These entries now count as time NOT on the bench (they
+    are shown as "Recorded by <name>" so RMG can tell them from Karnex
+    assignments). A running one ("I am still on this") has no end. Jobs,
+    education and certificates never count. Savepointed: a DB before 0165
+    has no table and simply reads as none."""
+    out: dict[int, list[dict]] = defaultdict(list)
+    if not ids:
+        return out
+    try:
+        from models.employee_portal import EmployeeCareerEntry as E
+        with db.begin_nested():
+            rows = db.execute(select(E).where(E.employee_id.in_(ids), E.kind == "project",
+                                              E.start_date.is_not(None))
+                              .order_by(E.start_date.desc(), E.id.desc())).scalars().all()
+    except Exception:  # noqa: BLE001
+        log.debug("own project entries unavailable", exc_info=True)
+        return out
+    for r in rows:
+        end = None if r.is_current else (r.end_date or r.start_date)
+        out[r.employee_id].append({
+            "entry_id": r.id, "title": r.title, "organisation": r.organisation, "role": r.role,
+            "location": r.location, "start": r.start_date, "end": end, "current": bool(r.is_current),
+            "skills": [s for s in (r.skills or []) if isinstance(s, str)],
+            "added_by": r.added_by_name,
+        })
+    return out
+
+
+def own_spans(own: list[dict] | None) -> list[tuple[date | None, date | None]]:
+    return [(o["start"], o["end"]) for o in (own or [])]
 
 
 def _designations(db: Session, emps: list[Employee]) -> tuple[dict, dict]:
@@ -449,14 +491,20 @@ def login_ids(db: Session, emps: list[Employee]) -> dict[int, int]:
 
 def _row(emp: Employee, dep: dict, assigns: list[dict], dn: dict, pn: dict, tasks: dict,
          last_act: date | None, resume: dict | None, login: int | None, today: date,
-         group: dict | None = None) -> dict:
-    periods = bench_periods(emp.date_of_joining, [(a["start"], a["end"]) for a in assigns], today)
+         group: dict | None = None, own: list[dict] | None = None) -> dict:
+    own = own or []
+    periods = bench_periods(emp.date_of_joining,
+                            [(a["start"], a["end"]) for a in assigns] + own_spans(own), today)
     current = periods[-1] if periods and periods[-1]["end"] is None else None
     on_bench = dep.get("status") == BENCH
-    bench_since = current["start"] if (on_bench and current) else (emp.date_of_joining if on_bench and not assigns else None)
+    # The bench runs from the end of the last project — Karnex's or one the
+    # person recorded (28 Nov 2026); a running recorded project = not on the bench.
+    bench_since = current["start"] if (on_bench and current) else None
     bench_days = (today - bench_since).days + 1 if bench_since else None
     live = [a for a in assigns if a["active"] and not a["exited"] and (a["end"] is None or a["end"] >= today)]
     last = next((a for a in assigns if a["end"] and a["end"] < today), None)
+    own_live = [o for o in own if o["end"] is None or o["end"] >= today]
+    own_last = max((o for o in own if o["end"] and o["end"] < today), key=lambda o: o["end"], default=None)
     return {
         "id": emp.id, "name": _name(emp), "employee_code": emp.employee_code,
         "email": emp.email, "phone": emp.phone,
@@ -475,6 +523,13 @@ def _row(emp: Employee, dep: dict, assigns: list[dict], dn: dict, pn: dict, task
                     for a in live],
         "last_project": ({"project_id": last["project_id"], "project": last["project"], "customer": last["customer"],
                           "ended": _iso(last["end"])} if last else None),
+        # 28 Nov 2026: projects the person recorded themselves (My history).
+        "own_projects_count": len(own),
+        "own_current": [{"entry_id": o["entry_id"], "project": o["title"], "customer": o["organisation"],
+                         "since": _iso(o["start"]), "until": _iso(o["end"])} for o in own_live],
+        "own_last_project": ({"entry_id": own_last["entry_id"], "project": own_last["title"],
+                              "customer": own_last["organisation"], "ended": _iso(own_last["end"])}
+                             if own_last else None),
         "tasks_open": tasks.get("open", 0), "tasks_overdue": tasks.get("overdue", 0),
         "last_activity": _iso(last_act), "logged_today": bool(last_act and last_act >= today),
         "resume_percent": resume["percent"] if resume else None,
@@ -511,8 +566,9 @@ def people(db: Session, view: str = "bench", *, search: str = "", skill: str = "
     resumes = _resumes(db, ids)
     logins = login_ids(db, emps)
     groups = memberships(db, ids)
+    own = _own_projects(db, ids)
     rows = [_row(e, dep.get(e.id, {}), assigns.get(e.id, []), dn, pn, tasks.get(e.id, {}), acts.get(e.id),
-                 resumes.get(e.id), logins.get(e.id), today, groups.get(e.id)) for e in emps]
+                 resumes.get(e.id), logins.get(e.id), today, groups.get(e.id), own.get(e.id)) for e in emps]
     training = _training_for(db, ids)
     for r in rows:
         r["training"] = training.get(r["id"])
@@ -586,10 +642,12 @@ def person(db: Session, employee_id: int, today: date | None = None) -> dict:
     dep = deployment_by_employee(db, [emp.id], today)
     assigns = _assignments(db, [emp.id]).get(emp.id, [])
     dn, pn = _designations(db, [emp])
+    own = _own_projects(db, [emp.id]).get(emp.id, [])
     row = _row(emp, dep.get(emp.id, {}), assigns, dn, pn, _task_counts(db, [emp.id], today).get(emp.id, {}),
                _last_activity(db, [emp.id]).get(emp.id), _resumes(db, [emp.id]).get(emp.id),
-               login_ids(db, [emp]).get(emp.id), today, memberships(db, [emp.id]).get(emp.id))
-    periods = bench_periods(emp.date_of_joining, [(a["start"], a["end"]) for a in assigns], today)
+               login_ids(db, [emp]).get(emp.id), today, memberships(db, [emp.id]).get(emp.id), own)
+    periods = bench_periods(emp.date_of_joining,
+                            [(a["start"], a["end"]) for a in assigns] + own_spans(own), today)
     timeline = [{"kind": "project", "start": _iso(a["start"]), "end": _iso(a["end"]),
                  "project_id": a["project_id"], "project": a["project"], "customer": a["customer"],
                  "role": a["role"], "release_date": _iso(a["release_date"]),
@@ -597,6 +655,16 @@ def person(db: Session, employee_id: int, today: date | None = None) -> dict:
                  "days": ((a["end"] or today) - a["start"]).days + 1 if a["start"] else None,
                  "live": a["active"] and not a["exited"] and (a["end"] is None or a["end"] >= today)}
                 for a in assigns]
+    joined = emp.date_of_joining
+    timeline += [{"kind": "own_project", "start": _iso(o["start"]), "end": _iso(o["end"]),
+                  "entry_id": o["entry_id"], "project": o["title"], "customer": o["organisation"],
+                  "role": o["role"], "location": o["location"], "skills": o["skills"],
+                  "recorded_by": o["added_by"],
+                  # before joining Karnex = earlier experience, not Karnex time
+                  "before_karnex": bool(joined and o["end"] and o["end"] < joined),
+                  "days": ((o["end"] or today) - o["start"]).days + 1,
+                  "live": o["end"] is None or o["end"] >= today}
+                 for o in own]
     timeline += [{"kind": "bench", "start": _iso(p["start"]), "end": _iso(p["end"]), "days": p["days"]}
                  for p in periods]
     timeline.sort(key=lambda t: t["start"] or "", reverse=True)
