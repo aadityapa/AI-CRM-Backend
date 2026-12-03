@@ -539,7 +539,7 @@ def _payments_in_window(db: Session, start: date, end: date,
     rows = db.execute(
         select(Invoice.invoice_date, InvoicePayment.amount, INVOICE_CUSTOMER_ID, Invoice.project_id,
                InvoicePayment.payment_date, Invoice.id, InvoicePayment.receipt_id,
-               Timesheet.year, Timesheet.month, InvoicePayment.created_at)
+               Timesheet.year, Timesheet.month, InvoicePayment.created_at, InvoicePayment.gst_part)
         .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
         .join(Project, Project.id == Invoice.project_id)
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
@@ -552,7 +552,9 @@ def _payments_in_window(db: Session, start: date, end: date,
              "receipt_id": r[6], "on_account": False,
              # When the payment was recorded / mapped — the dashboard's "mapping
              # changed after the month closed" note reads it (5 Nov 2026).
-             "mapped_at": r[9]}
+             "mapped_at": r[9],
+             # What it paid for (0168) — None for payments before the split.
+             "gst_part": _num(r[10]) if r[10] is not None else None}
             for r in rows]
 
 

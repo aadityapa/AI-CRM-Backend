@@ -43,7 +43,7 @@ from routers.crm.customer_receipts import (
 )
 from routers.crm.tds_receipts import TdsMapItem, _apply as apply_tds, cap_for, open_tds
 from schemas.common import envelope
-from services import tax
+from services import payment_split, tax
 from services import tds as tds_svc
 
 router = APIRouter(prefix="/api/receipt-mapping", tags=["receipt-mapping"])
@@ -321,6 +321,7 @@ def map_money(body: MapIn, db: Session = Depends(get_crm_db), user: CurrentUser 
                 payment_mode=receipt.payment_mode, reference_number=receipt.reference_number,
                 notes=f"From customer receipt #{receipt.id}", receipt_id=receipt.id,
                 attachment_url=receipt.proof_url, created_by=user.id,
+                **payment_split.split_for(db, inv, take),
             ))
             tax.apply_invoice_payment(inv, take)
             cash_total += take

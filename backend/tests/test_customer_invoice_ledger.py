@@ -73,5 +73,6 @@ def test_the_ledger_lines_tie_up(book):
     assert [g["label"] for g in grouped["groups"]] == ["Pune", "Bengaluru", "No branch on record"]
     assert rep["options"]["branches"][-1] == {"id": 0, "name": "No branch on record"}
     csv_text = svc.to_csv(rep["rows"])
-    assert csv_text.splitlines()[0].startswith("Invoice Date,Invoice No.,Customer")
+    assert csv_text.splitlines()[0].startswith("Invoice Date,Invoice No.,Employee")
+    assert "Customer" not in csv_text.splitlines()[0] and "Days late" not in csv_text.splitlines()[0]
     assert len(svc.to_xlsx(svc.ledger(s, f, today=TODAY, export=True), "Customer Ledger — VISTEON")) > 2000

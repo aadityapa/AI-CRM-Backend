@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from models import CustomerBranch, CustomerReceipt, Invoice, InvoicePayment, Project
 from models.finance import TdsRecord
-from services import tax
+from services import payment_split, tax
 
 TWO = Decimal("0.01")
 MIN_REVERSE_REASON = 10
@@ -153,6 +153,7 @@ def record_payment(db: Session, invoice: Invoice, *, payment_date, amount, payme
         invoice_id=invoice.id, payment_date=payment_date, amount=amount,
         payment_mode=payment_mode or None, reference_number=ref, notes=note,
         attachment_url=attachment_url, receipt_id=getattr(receipt, "id", None), created_by=uid,
+        **payment_split.split_for(db, invoice, amount),
     )
     db.add(payment)
     tax.apply_invoice_payment(invoice, amount)

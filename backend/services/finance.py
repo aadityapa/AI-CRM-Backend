@@ -922,6 +922,9 @@ def serialize_payment(payment: InvoicePayment) -> dict:
         "receipt_id": payment.receipt_id,
         "created_by": getattr(payment, "created_by", None),
         "created_at": _iso(getattr(payment, "created_at", None)),
+        # What it paid for (0168): GST part · value-before-GST part.
+        "gst_part": _num(getattr(payment, "gst_part", None)) if getattr(payment, "gst_part", None) is not None else None,
+        "base_part": _num(getattr(payment, "base_part", None)) if getattr(payment, "base_part", None) is not None else None,
     }
 
 

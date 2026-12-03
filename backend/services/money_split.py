@@ -36,6 +36,11 @@ up to Revenue (Ex. Tax):
 * Received (Ex. Tax) = Revenue (Ex. Tax) − Due (Ex. Tax). A fully paid invoice
                        counts its whole value before GST; a partly paid one its share.
 
+30 Nov 2026 (0168): when every cash payment of the invoice records what it paid for
+(`invoice_payments.gst_part`, `services/payment_split`), Due (Ex. Tax) is exact —
+value before GST − its cash − TDS deducted — so a customer who paid only the GST
+reads the whole value before GST due. Older payments keep the pro-rata estimate.
+
 Everything except `tds_by_invoice` is PURE.
 """
 from __future__ import annotations
@@ -80,8 +85,21 @@ def expected_tds_rate() -> float:
     return max(0.0, min(pct, 30.0)) / 100.0
 
 
-def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float) -> dict:
-    """One invoice's split. `tds` = {"amount": booked, "received": Form 16A in}. PURE."""
+def exact_due_ex(sub_total: float, cash: float, gst_cash: float, tds_booked: float,
+                 balance: float, paid_in_full: bool) -> tuple[float, float]:
+    """(received_ex, due_ex) when the payments' GST part is known (0168). PURE."""
+    sub = max(0.0, _f(sub_total))
+    if paid_in_full or sub <= 0:
+        return round(sub, 2), 0.0
+    base_in = max(0.0, _f(cash) - _f(gst_cash)) + max(0.0, _f(tds_booked))
+    due = round(min(sub, max(0.0, sub - base_in), max(0.0, _f(balance))), 2)
+    return round(sub - due, 2), due
+
+
+def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float,
+                  gst_cash: float | None = None) -> dict:
+    """One invoice's split. `tds` = {"amount": booked, "received": Form 16A in};
+    `gst_cash` = the GST part of the cash when every payment records it. PURE."""
     ex, inc = _f(inv.get("sub_total")), _f(inv.get("grand_total"))
     balance = max(0.0, _f(inv.get("balance")))
     paid_in_full = str(inv.get("status") or "").lower() == "paid"
@@ -100,7 +118,10 @@ def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float) -> dict
     if paid_in_full:
         due_bank = 0.0
     due_tds = max(0.0, rec_tds - tds_in)
-    received_ex, due_ex = ex_tax_split(ex, inc, balance, paid_in_full)
+    if gst_cash is not None:
+        received_ex, due_ex = exact_due_ex(ex, cash, gst_cash, booked, balance, paid_in_full)
+    else:
+        received_ex, due_ex = ex_tax_split(ex, inc, balance, paid_in_full)
     return {
         "received_ex": received_ex, "due_ex": due_ex,
         "revenue_ex": ex, "revenue_inc": inc,
@@ -118,9 +139,14 @@ def money_by_month(months, invoices: list[dict], payments: list[dict],
     `payments` are the rows `revenue_report._payments_in_window` returns (mapped
     cash only — money still on account is not received against any invoice)."""
     cash_by: dict[int, float] = defaultdict(float)
+    gst_by: dict[int, float | None] = {}
     for p in payments:
         if p.get("invoice_id") and not p.get("on_account"):
-            cash_by[p["invoice_id"]] += _f(p.get("amount"))
+            iid = p["invoice_id"]
+            cash_by[iid] += _f(p.get("amount"))
+            prev = gst_by.get(iid, 0.0)
+            # One payment with no split (before 0168) → the estimate for that invoice.
+            gst_by[iid] = None if prev is None or p.get("gst_part") is None else prev + _f(p.get("gst_part"))
     out: dict[str, dict] = {}
     for m in months:
         acc = {k: 0.0 for k in KEYS}
@@ -130,7 +156,8 @@ def money_by_month(months, invoices: list[dict], payments: list[dict],
             if not d or not (m.start <= d <= m.end):
                 continue
             n += 1
-            row = invoice_money(inv, cash_by.get(inv["id"], 0.0), tds.get(inv["id"]), rate)
+            row = invoice_money(inv, cash_by.get(inv["id"], 0.0), tds.get(inv["id"]), rate,
+                                gst_by.get(inv["id"]) if inv["id"] in gst_by else None)
             for k in KEYS:
                 acc[k] += row[k]
         out[m.key] = {**{k: round(v, 2) for k, v in acc.items()}, "invoices": n}
@@ -155,6 +182,25 @@ def tds_by_invoice(db: Session, invoice_ids: list[int]) -> dict[int, dict]:
                     select(TdsRecord.invoice_id, TdsRecord.tds_amount, TdsRecord.tds_paid)
                     .where(TdsRecord.invoice_id.in_(list(set(invoice_ids))))).all():
                 out[iid] = {"amount": _f(amount), "received": _f(paid)}
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
+def gst_cash_by_invoice(db: Session, invoice_ids: list[int]) -> dict[int, float | None]:
+    """{invoice id: GST part of its cash} — None when any payment predates 0168
+    (or there is no payment). Never raises."""
+    if not invoice_ids:
+        return {}
+    from models import InvoicePayment
+
+    out: dict[int, float | None] = {}
+    try:
+        with db.begin_nested():
+            for iid, gp in db.execute(select(InvoicePayment.invoice_id, InvoicePayment.gst_part)
+                                      .where(InvoicePayment.invoice_id.in_(list(set(invoice_ids))))).all():
+                prev = out.get(iid, 0.0)
+                out[iid] = None if prev is None or gp is None else prev + _f(gp)
     except Exception:  # noqa: BLE001
         return {}
     return out

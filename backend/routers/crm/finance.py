@@ -1151,6 +1151,18 @@ def _with_approval(db: Session, invoice: Invoice, user, data: dict) -> dict:
             row["recorded_by_name"] = names.get(row.get("created_by") or 0)
     if isinstance(data.get("tds_record"), dict) and tds is not None:
         data["tds_record"]["created_by_name"] = names.get(getattr(tds, "created_by", None) or 0)
+    # Value before GST vs GST — received and still due (0168, 30 Nov 2026).
+    if (getattr(invoice, "kind", None) or "Tax") != "Proforma":
+        from services import payment_split
+        pays = [(p.amount, getattr(p, "gst_part", None)) for p in payments]
+        common = dict(sub_total=invoice.sub_total, grand_total=invoice.grand_total, gst=invoice.tax_amount,
+                      payments=pays, tds=getattr(invoice, "tds_deducted", 0),
+                      adjusted=getattr(invoice, "settled_adjustment", 0))
+        data["money_parts"] = {
+            **payment_split.invoice_parts(**common, paid_in_full=str(invoice.payment_status) in ("Paid", "PaymentStatus.PAID")
+                                          or getattr(invoice.payment_status, "value", None) == "Paid"),
+            "expected_next": payment_split.expected_next(**common),
+        }
     # What the invoice is FOR — the work month, a cross-month period, the
     # employee, the branch (20 Oct 2026, user ask: "show which month this
     # invoice is" on the invoice page header).

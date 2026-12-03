@@ -1,6 +1,7 @@
 """Opportunity service helpers: pipeline stage machine, FK validation, skills, serialization."""
 from __future__ import annotations
 
+import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -160,6 +161,59 @@ _HOLDABLE_BY_CASCADE = frozenset({
 }) | PRE_SOURCING_STATUSES
 
 
+#: 2 Dec 2026 (user report: C-2026-00054 reactivated by Admin, the deal read Active but
+#: its position stayed "Closed" on every list): a requirement closed BEFORE the
+#: 4 Nov `closed_from_status` bookkeeping — by an older cascade, or by migration
+#: 0114's repair, which wrote no note — has nothing to resume to, so Reactivate left
+#: it Closed. User rule: when the deal is made Active, its position is live again.
+#: `reopen_status` works out where it stood, best evidence first.
+_REOPEN_WAS_RE = re.compile(
+    r"sourcing status (?P<a>[A-Za-z _]+?) → (?:Closed|Cancelled)|\(was (?P<b>[A-Za-z_ ]+)\)")
+_REOPEN_SKIP = frozenset({"Closed", "Cancelled", "On_Hold", "Fulfilled"})
+
+
+def reopen_status(db: Session, req: Requirement) -> str:
+    """Where a Closed / Cancelled requirement goes back to when its deal is reopened.
+
+    1. `closed_from_status` (the close remembered it);
+    2. the status named by the latest close note on the requirement's own log
+       ("sourcing status In Progress → Closed", "Closed (was Posted_On_Portals)");
+    3. In_Progress when candidates were already applied to the deal;
+    4. Open_For_Sourcing when RMG had approved it, else Pending_Engineering_Review.
+    """
+    from models import CandidateProfile, RequirementActivityLog, RequirementStatus
+
+    valid = {s.value for s in RequirementStatus}
+    if req.closed_from_status in valid and req.closed_from_status not in _REOPEN_SKIP:
+        return req.closed_from_status
+    try:
+        with db.begin_nested():
+            notes = db.execute(
+                select(RequirementActivityLog.comment)
+                .where(RequirementActivityLog.requirement_id == req.id,
+                       RequirementActivityLog.action_type.in_(("OPPORTUNITY_STAGE", "CLOSED", "CANCELLED")))
+                .order_by(RequirementActivityLog.timestamp.desc(), RequirementActivityLog.id.desc())
+                .limit(10)
+            ).scalars().all()
+        for note in notes:
+            m = _REOPEN_WAS_RE.search(note or "")
+            if not m:
+                continue
+            was = (m.group("a") or m.group("b") or "").strip().replace(" ", "_")
+            if was in valid and was not in _REOPEN_SKIP:
+                return was
+    except Exception:  # noqa: BLE001 — the fallbacks below still decide
+        pass
+    has_applicants = db.execute(
+        select(CandidateProfile.id).where(CandidateProfile.opportunity_id == req.opportunity_id).limit(1)
+    ).first() is not None if req.opportunity_id else False
+    if has_applicants:
+        return RequirementStatus.IN_PROGRESS.value
+    if req.engineering_reviewed_at is not None:
+        return RequirementStatus.OPEN_FOR_SOURCING.value
+    return RequirementStatus.PENDING_ENGINEERING_REVIEW.value
+
+
 def cascade_stage_to_requirements(db: Session, opp: Opportunity, new_stage: str,
                                   acting_user_id: int, reason: str = "") -> list[dict]:
     """Move the opportunity's requirement(s) to match the new stage.
@@ -184,6 +238,11 @@ def cascade_stage_to_requirements(db: Session, opp: Opportunity, new_stage: str,
     for req in reqs:
         current = req.status.value if hasattr(req.status, "value") else str(req.status)
         closed_from = getattr(req, "closed_from_status", None)
+        if (new_stage == STAGE_RESUMES_REQUIREMENT and current in ("Closed", "Cancelled")
+                and not closed_from):
+            # Reopened by an explicit Reactivate — the position must be live again
+            # even when the close left no note (2 Dec 2026).
+            closed_from = reopen_status(db, req)
         target = requirement_status_for_stage(new_stage, current, req.held_from_status, closed_from)
         if not target or target == current:
             continue

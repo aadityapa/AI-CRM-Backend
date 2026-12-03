@@ -63,7 +63,7 @@ from models import (
 from models.finance import TdsRecord
 from models.finance import InvoiceKind
 from schemas.common import envelope
-from services import tax
+from services import payment_split, tax
 from services.crm_common import paginate, save_upload
 from services import tds as tds_svc
 from services.finance import serialize_tds
@@ -246,6 +246,21 @@ def _invoice_brief(db: Session, invoices: list[Invoice]) -> list[dict]:
     proj = {p.id: p for p in db.execute(
         select(Project).where(Project.id.in_({i.project_id for i in invoices}))
     ).scalars().all()} if invoices else {}
+    # GST already paid in cash (0168) — the TDS pop-up's part-payment split reads it.
+    gst_paid: dict[int, float] = {}
+    try:
+        from services import payment_split
+        rows_by: dict[int, list] = {}
+        with db.begin_nested():
+            for iid, amt, gp in db.execute(
+                    select(InvoicePayment.invoice_id, InvoicePayment.amount, InvoicePayment.gst_part)
+                    .where(InvoicePayment.invoice_id.in_([i.id for i in invoices]))).all() if invoices else []:
+                rows_by.setdefault(iid, []).append((amt, gp))
+        for i in invoices:
+            gst_paid[i.id] = float(payment_split.prior_split(rows_by.get(i.id, []), grand_total=i.grand_total,
+                                                             gst=i.tax_amount)[1])
+    except Exception:  # noqa: BLE001 — before 0168 the split is simply unknown
+        gst_paid = {}
     return [{
         "id": i.id,
         "invoice_number": i.invoice_number,
@@ -258,6 +273,8 @@ def _invoice_brief(db: Session, invoices: list[Invoice]) -> list[dict]:
         "grand_total": float(i.grand_total or 0),
         "paid_amount": float(i.paid_amount or 0),
         "tds_deducted": float(getattr(i, "tds_deducted", 0) or 0),
+        "gst_paid": gst_paid.get(i.id, 0.0),
+        "settled_adjustment": float(getattr(i, "settled_adjustment", 0) or 0),
         # The invoice's TDS (16 Oct 2026) — None = none recorded yet.
         "tds": serialize_tds(tds[i.id]) if i.id in tds else None,
         "balance_amount": float(i.balance_amount or 0),
@@ -819,6 +836,7 @@ def create_receipt(body: ReceiptIn, db: Session = Depends(get_crm_db),
             reference_number=(body.reference_number or "").strip() or None,
             notes=f"From customer receipt #{receipt.id}", receipt_id=receipt.id,
             attachment_url=receipt.proof_url, created_by=user.id,
+            **payment_split.split_for(db, inv, take),
         ))
         tax.apply_invoice_payment(inv, take)
     db.commit()
@@ -1097,6 +1115,7 @@ def allocate_receipt(receipt_id: int, body: AllocateIn, db: Session = Depends(ge
             payment_mode=receipt.payment_mode, reference_number=receipt.reference_number,
             notes=f"From customer receipt #{receipt.id}", receipt_id=receipt.id,
             attachment_url=receipt.proof_url, created_by=user.id,
+            **payment_split.split_for(db, inv, take),
         ))
         tax.apply_invoice_payment(inv, take)
     receipt.unallocated_amount = left

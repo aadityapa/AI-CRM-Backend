@@ -137,7 +137,10 @@ def segments(rows: list[dict], defs, amount_key: str | None = None) -> list[dict
     for key, label, tone in defs:
         hit = [r for r in rows if r.get("segment") == key]
         out.append({"key": key, "label": label, "tone": tone, "count": len(hit),
-                    "amount": round(sum(float(r.get(amount_key) or 0) for r in hit), 2) if amount_key else None})
+                    "amount": round(sum(float(r.get(amount_key) or 0) for r in hit), 2) if amount_key else None,
+                    # 2 Dec 2026: the page recounts the chips over the rows a month bar /
+                    # tile narrowed the table to, summing this field of each row.
+                    "amount_key": amount_key})
     return out
 
 
@@ -354,10 +357,12 @@ def with_money_split(db: Session, rows: list[dict]) -> dict:
 
     rate = money_split.expected_tds_rate()
     tds = money_split.tds_by_invoice(db, [r["id"] for r in rows])
+    gst_cash = money_split.gst_cash_by_invoice(db, [r["id"] for r in rows])
     for r in rows:
         inv = {"sub_total": r["sub_total"], "grand_total": r["grand_total"], "balance": r["balance"],
                "status": "Paid" if r["stage"] == "paid" else ""}
-        r.update({k: round(v, 2) for k, v in money_split.invoice_money(inv, r["paid"], tds.get(r["id"]), rate).items()})
+        r.update({k: round(v, 2) for k, v in money_split.invoice_money(inv, r["paid"], tds.get(r["id"]), rate,
+                                                                           gst_cash.get(r["id"])).items()})
         # 20 Nov 2026 — the before-GST split follows the dashboard's own rule.
         r["balance_ex"] = r["due_ex"]
     total = money_split.totals(rows)

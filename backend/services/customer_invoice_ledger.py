@@ -63,13 +63,12 @@ DEFAULT_TERMS_DAYS = billing_rules.DEFAULT_TERMS_DAYS
 GST_TYPES = ("intra", "inter")
 TDS_STATES = ("none", "pending", "received", "booked")
 SORTS = ("date", "date_desc", "number", "customer", "grand", "balance", "days_late")
-#: Columns in the CA's order — key · label · money?
+#: Columns in the CA's order — key · label · money? (2 Dec 2026: Customer, Branch,
+#: Project, Due date, Days late, Status, GST type, IRN and Customer approved left the
+#: page and the exports — they stay as FILTERS and on every row of the payload.)
 COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("invoice_date", "Invoice Date", False),
     ("invoice_number", "Invoice No.", False),
-    ("customer", "Customer", False),
-    ("branch", "Branch", False),
-    ("project", "Project", False),
     ("employee", "Employee", False),
     ("po_number", "PO No.", False),
     ("month_label", "Work month", False),
@@ -87,12 +86,6 @@ COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("tds_pending", "TDS pending", True),
     ("adjusted", "Adjusted", True),
     ("balance", "Balance", True),
-    ("due_date", "Due date", False),
-    ("days_late", "Days late", False),
-    ("status_label", "Status", False),
-    ("gst_type", "GST type", False),
-    ("irn", "IRN", False),
-    ("customer_approved", "Customer approved", False),
 )
 
 
@@ -482,11 +475,7 @@ def to_csv(rows: list[dict]) -> str:
         line = []
         for k, _, money in COLUMNS:
             v = r.get(k)
-            if k == "irn" or k == "customer_approved":
-                v = "Yes" if v else "No"
-            elif k == "gst_type":
-                v = {"intra": "CGST+SGST", "inter": "IGST"}.get(v, "")
-            elif money:
+            if money:
                 v = f"{float(v or 0):.2f}"
             s = "" if v is None else str(v)
             if s[:1] in ("=", "+", "-", "@"):
@@ -518,29 +507,30 @@ def to_xlsx(report: dict, title: str) -> bytes:
     ws.append([l for _, l, _ in COLUMNS])
     for c in ws[4]:
         c.fill, c.font, c.alignment = navy, white, Alignment(wrap_text=True, vertical="center")
+    keys = [k for k, _, _ in COLUMNS]
+
+    def at(values: dict) -> list:
+        """A row with each value under its column (by key)."""
+        return [values.get(k, "") for k in keys]
+
     op = report["opening"]
-    ws.append(["", "Opening balance", f"{op['invoices']} earlier invoices", "", "", "", "", "", "", "", "", "", "", "",
-               "", "", "", "", "", "", "", op["balance"]])
+    ws.append(at({"invoice_number": "Opening balance", "employee": f"{op['invoices']} earlier invoices",
+                  "balance": op["balance"]}))
     ws[ws.max_row][1].font = bold
     for r in report["rows"]:
         line = []
         for k, _, money in COLUMNS:
             v = r.get(k)
-            if k in ("irn", "customer_approved"):
-                v = "Yes" if v else "No"
-            elif k == "gst_type":
-                v = {"intra": "CGST+SGST", "inter": "IGST"}.get(v, "")
-            elif money:
+            if money:
                 v = float(v or 0)
             line.append(v)
         ws.append(line)
     t = report["totals"]
-    ws.append(["", "Total", f"{t['invoices']} invoices"] + [
-        (t.get(k) if money else "") for k, _, money in COLUMNS[3:]])
+    ws.append(at({**{k: t.get(k) for k, _, money in COLUMNS if money},
+                  "invoice_number": "Total", "employee": f"{t['invoices']} invoices"}))
     for c in ws[ws.max_row]:
         c.font = bold
-    ws.append(["", "Closing balance", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
-               report["closing_balance"]])
+    ws.append(at({"invoice_number": "Closing balance", "balance": report["closing_balance"]}))
     ws[ws.max_row][1].font = bold
     for i, (k, _, money) in enumerate(COLUMNS, start=1):
         ws.column_dimensions[get_column_letter(i)].width = 16 if money else 18

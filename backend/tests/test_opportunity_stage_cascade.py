@@ -52,6 +52,7 @@ for _m in [
 ]:
     importlib.import_module(f"models.{_m}")
 
+from datetime import datetime as _dt  # noqa: E402
 from models.base import Base  # noqa: E402
 from models import (  # noqa: E402
     Customer, OppType, Opportunity, PipelineStage, Requirement,
@@ -601,6 +602,31 @@ def test_reopen_after_a_close_out_of_a_hold_goes_back_to_before_the_hold(db):
     cascade_stage_to_requirements(db, opp, PS.ACTIVE.value, SALES.id, "")
     db.commit(); db.refresh(req)
     assert req.status == RS.IN_PROGRESS
+
+
+def test_reactivate_reopens_a_position_closed_without_bookkeeping(db):
+    """2 Dec 2026 (C-2026-00054): closed before closed_from_status existed — the deal read
+    Active, the position stayed Closed. Reactivate now works out where it stood."""
+    opp, req = _deal(db, req_status=RS.CLOSED, stage=PS.CLOSED_WON)
+    db.add(RequirementActivityLog(requirement_id=req.id, user_id=1, action_type="OPPORTUNITY_STAGE",
+                                  comment="Opportunity C-2026-00087 moved to Closed Won — "
+                                          "sourcing status Posted On Portals → Closed"))
+    db.commit()
+    moved = cascade_stage_to_requirements(db, opp, PS.ACTIVE.value, SALES.id, "")
+    db.commit(); db.refresh(req)
+    assert req.status == RS.POSTED_ON_PORTALS
+    assert moved and moved[0]["to"] == RS.POSTED_ON_PORTALS.value
+
+    # No note at all (migration 0114 wrote none) → sourcing again from RMG's approval.
+    opp2, req2 = _deal(db, suffix="z", req_status=RS.CANCELLED, stage=PS.CLOSED_LOST)
+    req2.engineering_reviewed_at = _dt(2026, 10, 1)
+    db.commit()
+    cascade_stage_to_requirements(db, opp2, PS.ACTIVE.value, SALES.id, "")
+    db.commit(); db.refresh(req2)
+    assert req2.status == RS.OPEN_FOR_SOURCING
+    # A Fulfilled position is a fact — reopening the deal leaves it.
+    opp3, req3 = _deal(db, suffix="y", req_status=RS.FULFILLED, stage=PS.CLOSED_WON)
+    assert cascade_stage_to_requirements(db, opp3, PS.ACTIVE.value, SALES.id, "") == []
 
 
 def test_pure_rule_restores_closed_from():

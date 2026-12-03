@@ -281,6 +281,11 @@ class InvoicePayment(Base):
     #: Who recorded it (0144). From a receipt = the receipt's author.
     created_by = sa.Column(sa.Integer, nullable=True)
     created_at = sa.Column(sa.DateTime(timezone=True), nullable=True, server_default=sa.func.now())
+    #: What this cash paid for (0168, 30 Nov 2026 — `services/payment_split`):
+    #: the GST part and the value-before-GST part; they add up to `amount`.
+    #: NULL = recorded before 0168 and not back-filled.
+    gst_part = sa.Column(sa.Numeric(14, 2), nullable=True)
+    base_part = sa.Column(sa.Numeric(14, 2), nullable=True)
 
     invoice = relationship("Invoice", back_populates="payments")
     receipt = relationship("CustomerReceipt", back_populates="payments")
