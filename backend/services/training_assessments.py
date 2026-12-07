@@ -537,3 +537,148 @@ def auto_draft_in_background(module_id: int) -> None:
             db.close()
 
     threading.Thread(target=_run, daemon=True, name=f"training-module-test-{module_id}").start()
+
+
+AUTO_BY = "Automatic (AI)"
+RUNNING = "ai-running"
+RUNNING_STALE_MIN = 30
+
+
+def _running(a: TrainingAssessment | None) -> bool:
+    if a is None or a.drafted_by != RUNNING or a.drafted_at is None:
+        return False
+    at = a.drafted_at if a.drafted_at.tzinfo else a.drafted_at.replace(tzinfo=timezone.utc)
+    return (_now() - at).total_seconds() < RUNNING_STALE_MIN * 60
+
+
+def preparing(a: TrainingAssessment | None) -> bool:
+    """A file's test is being written right now (another process may be doing it)."""
+    return _running(a)
+
+
+def ensure_file_test(db: Session, module: TrainingModule, file_key: str) -> TrainingAssessment | None:
+    """User rule (7 Dec 2026): every file ends with a 10-question test, ready at once.
+    Approved → nothing to do. A draft with questions → approved automatically. Nothing yet →
+    a video / audio file is transcribed first, then the AI writes the test and it is
+    approved automatically (RMG can still edit it or send it back to draft)."""
+    from services.training_library import find_file
+    f = find_file(module, file_key)
+    a = get_for(db, module.id, file_key)
+    if a is not None and a.status == "approved" and a.questions:
+        return a
+    if a is not None and a.questions and len(a.questions) >= MIN_QUESTIONS:
+        a.status, a.approved_by, a.approved_by_name, a.approved_at = "approved", None, AUTO_BY, _now()
+        a.updated_at = _now()
+        if a.drafted_by == RUNNING:
+            a.drafted_by = "ai"
+        db.commit()
+        return a
+    if _running(a):
+        return None
+    if a is None:
+        a = TrainingAssessment(module_id=module.id, file_key=file_key, questions=[])
+        db.add(a)
+    a.status, a.drafted_by, a.drafted_at = "draft", RUNNING, _now()
+    db.commit()
+    try:
+        from services import training_media_text as media
+        if media.is_media(f):
+            media.transcribe_file(module.id, f)
+        a = draft(db, module, file_key=file_key)
+        a.status, a.approved_by, a.approved_by_name, a.approved_at = "approved", None, AUTO_BY, _now()
+        db.commit()
+        return a
+    except Exception:
+        db.rollback()
+        a = get_for(db, module.id, file_key)
+        if a is not None and a.drafted_by == RUNNING:
+            a.drafted_by = "failed"
+            db.commit()
+        raise
+
+
+def auto_draft_file_in_background(module_id: int, file_key: str) -> None:
+    """One file's test, now (an employee opened / finished the file)."""
+    prepare_tests_in_background([(module_id, [file_key])])
+
+
+def prepare_module_tests_in_background(module_ids: list[int]) -> None:
+    """Every file test (+ the module test) of these modules, in order — started when a
+    course is given, so the tests exist before the employee reaches each file."""
+    prepare_tests_in_background([(mid, None) for mid in module_ids])
+
+
+def _auto_module_test(db: Session, m: TrainingModule) -> None:
+    if not ready_for_auto_draft(db, m):
+        return
+    a = draft_module_test(db, m)
+    if a is not None and a.questions and a.status != "approved":
+        a.status, a.approved_by, a.approved_by_name, a.approved_at = "approved", None, AUTO_BY, _now()
+        db.commit()
+
+
+def _tell_rmg_failed(db: Session, m: TrainingModule, key: str, reason: str) -> None:
+    """The AI could not write a file's test (no speech in the video, a scan…) → RMG types
+    its key points. Once per file."""
+    try:
+        from services.notify import notify_roles
+        name = next((x.get("name") for x in m.files or [] if x.get("key") == key), key)
+        with db.begin_nested():
+            notify_roles(db, ["RMG"], f"Type the key points of {name} — its test could not be written",
+                         f"The test on \"{name}\" ({m.title}) could not be written automatically ({reason}). Open "
+                         "Bench & Deployed ▸ Courses, type what the file teaches as its key points and draft the "
+                         "test — employees on this file are waiting.",
+                         "/admin/?view=crm&p=bench&tab=courses", event="training.module_done",
+                         dedupe_prefix=f"training_autotest_failed:{m.id}:{key}")
+        db.commit()
+    except Exception:  # noqa: BLE001
+        log.info("training: failed-test notice failed", exc_info=True)
+
+
+def prepare_tests_in_background(jobs: list[tuple[int, list[str] | None]]) -> None:
+    """[(module id, file keys | None = every file)] → `ensure_file_test` one after another
+    on its own session in a daemon thread; employees waiting on a file are told when its
+    test is ready. Failures are logged only."""
+    import threading
+
+    from openai_client import openai_key_configured
+    if not jobs or not openai_key_configured("eval"):
+        return
+
+    def _run() -> None:
+        from crm_db import get_session_factory
+        try:
+            db = get_session_factory()()
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            from services.training_library import ordered_files
+            for module_id, file_keys in jobs:
+                try:
+                    m = db.get(TrainingModule, module_id)
+                    if m is None:
+                        continue
+                    for key in file_keys or [x["key"] for x in ordered_files(m.files)]:
+                        try:
+                            a = ensure_file_test(db, m, key)
+                            if a is not None and a.status == "approved":
+                                from services.training_learning import tell_test_ready
+                                tell_test_ready(db, m, key)
+                        except HTTPException as exc:
+                            db.rollback()
+                            log.info("training: no automatic test for module %s file %s: %s",
+                                     module_id, key, exc.detail)
+                            _tell_rmg_failed(db, m, key, str(exc.detail))
+                        except Exception as exc:  # noqa: BLE001
+                            db.rollback()
+                            log.warning("training: automatic test failed for module %s file %s",
+                                        module_id, key, exc_info=True)
+                            _tell_rmg_failed(db, m, key, type(exc).__name__)
+                    _auto_module_test(db, m)
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                    log.warning("training: preparing tests failed for module %s", module_id, exc_info=True)
+        finally:
+            db.close()
+
+    threading.Thread(target=_run, daemon=True, name="training-tests").start()

@@ -7,8 +7,12 @@ rule 4 Dec 2026).
 * Inside a module the employee works through the files IN ORDER (natural name order:
   "DAY2" before "DAY10"). Only the first file is open; each next file opens when the
   one before is DONE — its test submitted (pass OR fail, user rule "for now";
-  `require_pass` on the assignment makes only a pass count) or, for a file with no
-  approved test, "Mark as done". A locked file is listed without a link.
+  `require_pass` on the assignment makes only a pass count). EVERY file ends with its
+  test (7 Dec 2026, user rule — "Mark as done" is gone, and the test is there at once):
+  giving a course starts writing every file's test (a video is transcribed first,
+  `training_media_text`) and approves it automatically; a file reached before its test
+  is ready reads "test being prepared" for the minute or two it takes, then the
+  employee is told. Files already marked done stay done. A locked file is listed without a link.
 * A module is DONE when every file is done and, if the module also has a final test
   (`file_key` NULL), that test was taken; a module with no files is done by its final
   test or "Mark complete". Done → the next module opens. All done → Completed.
@@ -138,7 +142,7 @@ def file_label(f: dict) -> str:
     if f["status"] == "open":
         if f.get("attempts"):
             return "Retake the test"
-        return "Watch / read, then take the test" if f.get("has_test") else "Open it, then mark as done"
+        return "Watch / read, then take the test" if f.get("has_test") else "Test being prepared"
     if f.get("attempts"):
         return f"Done · {f.get('last_score') or 0:.0f}%" + (" · passed" if f.get("passed") else "")
     return "Done"
@@ -217,6 +221,10 @@ def assign(db: Session, user, emp: Employee, course: TrainingCourse, *, module_i
     reconcile(db, a)
     db.commit()
     _tell_assigned(db, emp, a, added)
+    try:                         # every file's test is written now, before the employee gets there
+        tests.prepare_module_tests_in_background([m.id for m in mods if m.id not in have])
+    except Exception:  # noqa: BLE001
+        log.info("training: preparing tests failed to start", exc_info=True)
     return a
 
 
@@ -420,6 +428,7 @@ def module_row(p: TrainingProgress, m: TrainingModule, tests_of: dict, files_of:
         if not for_employee:
             row.pop("url", None)
             row.pop("preview_url", None)
+        row["test_waiting"] = bool(row["status"] == "open" and not row["has_test"])
         row["label"] = file_label(row)
         files.append(row)
     final = _test_facts(tests_of.get(None))
@@ -575,25 +584,74 @@ def open_file(db: Session, emp: Employee, progress_id: int, key: str) -> dict:
     r.opened_at = r.opened_at or _now()
     p.opened_at = p.opened_at or _now()
     db.commit()
+    if not is_approved(tests.get_for(db, m.id, key)):   # every open, until the test exists (a running job is skipped)
+        try:                                   # no test yet → the AI starts writing it (readable files)
+            tests.auto_draft_file_in_background(m.id, key)
+        except Exception:  # noqa: BLE001
+            log.info("training: file auto-draft failed to start", exc_info=True)
     return {"opened": True}
 
 
 def complete_file(db: Session, emp: Employee, progress_id: int, key: str) -> dict:
-    """"Mark as done" — only for a file with no approved test."""
+    """"I've finished it" on a file whose test is not approved yet (7 Dec 2026: every file
+    ends with its test, there is no "Mark as done"). Nothing moves: RMG / whoever gave the
+    training is told and the AI drafts the file's test when it can; approving it tells the
+    employee. A file with an approved test is finished by its test."""
     p, a, m = _own(db, emp, progress_id)
     _unlocked(p)
     r = _file_row(db, p, key)
+    if r.status == "done":
+        return {**_after(db, a, p), "test_waiting": False}
     if is_approved(tests.get_for(db, m.id, key)):
         raise HTTPException(status_code=409, detail="This file has a test — take the test to finish it.")
-    r.status, r.done_at = "done", r.done_at or _now()
     r.opened_at = r.opened_at or _now()
-    db.flush()
-    reconcile(db, a)
     db.commit()
-    out = _after(db, a, p)
-    if out["module_test_waiting"]:
-        _tell_waiting(db, emp, a, m)
-    return out
+    f = next((x for x in m.files or [] if x.get("key") == key), {})
+    _tell_file_waiting(db, emp, a, m, f.get("name") or key)
+    return {"test_waiting": True, "file": f.get("name") or key, "next_file": None, "module_test_next": False,
+            "module_test_waiting": False, "module_done": False, "next_module": None, "course_done": False}
+
+
+def _tell_file_waiting(db: Session, emp: Employee, a: TrainingAssignment, module: TrainingModule,
+                       file_name: str) -> None:
+    """The employee finished a file whose test is not ready → write it now (a video is
+    transcribed first). RMG hears only if it cannot be written automatically."""
+    key = next((x.get("key") for x in module.files or [] if x.get("name") == file_name), None)
+    try:
+        if key:
+            tests.auto_draft_file_in_background(module.id, key)
+    except Exception:  # noqa: BLE001
+        log.info("training: file auto-draft failed to start", exc_info=True)
+
+
+def tell_test_ready(db: Session, module: TrainingModule, file_key: str | None) -> int:
+    """RMG approved a file's test → tell every employee whose open file it is."""
+    if not file_key:
+        return 0
+    rows = db.execute(select(TrainingFileProgress, TrainingProgress, TrainingAssignment)
+                      .join(TrainingProgress, TrainingProgress.id == TrainingFileProgress.progress_id)
+                      .join(TrainingAssignment, TrainingAssignment.id == TrainingProgress.assignment_id)
+                      .where(TrainingProgress.module_id == module.id, TrainingFileProgress.file_key == file_key,
+                             TrainingFileProgress.status == "open", TrainingAssignment.status == "Active")).all()
+    name = next((x.get("name") for x in module.files or [] if x.get("key") == file_key), file_key)
+    told = 0
+    for _fr, _p, a in rows:
+        try:
+            emp = db.get(Employee, a.employee_id)
+            if emp is None:
+                continue
+            told += 1
+            from services.notify import notify_employee
+            with db.begin_nested():
+                notify_employee(db, emp, f"Your test on {name} is ready",
+                                f"The test on \"{name}\" ({module.title}) is ready — open My Workspace ▸ Training "
+                                "and take it; the next file opens after you submit it.",
+                                "/admin/?view=crm&p=my-workspace&tab=training", event=DONE_EVENT,
+                                dedupe_key=f"training_test_ready:{a.id}:{module.id}:{file_key}")
+        except Exception:  # noqa: BLE001
+            log.info("training: test-ready notice failed", exc_info=True)
+    db.commit()
+    return told
 
 
 def complete_module(db: Session, emp: Employee, progress_id: int) -> dict:

@@ -384,7 +384,7 @@ SUB_TABS: dict[str, dict[str, str]] = {
     # 25 Nov 2026: the employee portal adds Home, Open positions, AI interviews,
     # Applications and Training beside the first four.
     "my-workspace": {"home": "Home", "opportunities": "Open positions", "applications": "My applications",
-                     "interviews": "AI interview reports", "training": "Training",
+                     "interviews": "AI interview reports", "training": "Training", "tests": "My test results",
                      "today": "Today", "tasks": "Tasks", "resume": "Resume", "history": "History",
                      "referrals": "Refer a friend", "team": "My team (reporting managers)"},
     "branch-policy": {

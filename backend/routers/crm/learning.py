@@ -7,7 +7,9 @@ caller (`employee_team.member` — 404 otherwise).
     POST /api/my-workspace/learning/progress/{id}/open       I opened the module (files signed)
     POST /api/my-workspace/learning/progress/{id}/complete   a module with no files and no test
     POST /api/my-workspace/learning/progress/{id}/files/{key}/open      I opened this file
-    POST /api/my-workspace/learning/progress/{id}/files/{key}/complete  a file with no test → done
+    POST /api/my-workspace/learning/progress/{id}/files/{key}/complete  "I've finished it" on a file
+                                                             whose test is not ready → RMG told (nothing moves)
+    GET  /api/my-workspace/learning/results                  my own tests, question by question
     POST /api/my-workspace/learning/progress/{id}/test[?file_key=]      start a file's test (or the
                                                              module's final test) → questions (no answers)
     POST /api/my-workspace/learning/attempts/{id}            {answers: {question id: option}} → result
@@ -65,6 +67,13 @@ def my_learning(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(R
     return envelope(data=rows, meta={"summary": learning.summary(rows)})
 
 
+@router.get("/results")
+def my_results(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    """My own submitted tests, question by question (7 Dec 2026)."""
+    out = learning.test_results(db, _me(db, user).id)
+    return envelope(data=out["tests"], meta={"summary": out["summary"]})
+
+
 @router.post("/progress/{progress_id}/open")
 def open_module(progress_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
     return envelope(data=learning.open_module(db, _me(db, user), progress_id))
@@ -94,6 +103,8 @@ def start_test(progress_id: int, file_key: str | None = None, db: Session = Depe
 
 
 def _next_words(out: dict) -> str:
+    if out.get("test_waiting"):
+        return f"Your test on \"{out.get('file')}\" is being written now — it opens here in a minute or two"
     if out.get("course_done"):
         return "Course complete — well done"
     if out.get("next_file"):

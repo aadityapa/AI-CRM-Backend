@@ -579,6 +579,12 @@ def file_text(module: TrainingModule, key: str, key_points: str | None,
         if text.strip():
             chunks.append(f"FILE {f['name']}:\n{text.strip()}")
             used.append(f["name"])
+    if f.get("kind") in ("video", "audio"):            # what the video says (7 Dec 2026)
+        from services.training_media_text import cached
+        spoken = cached(module.id, key)
+        if spoken.strip():
+            chunks.append(f"WHAT {f['name']} SAYS (transcribed from its audio):\n{spoken.strip()}")
+            used.append(f["name"])
     return "\n\n".join(chunks)[:limit], used
 
 

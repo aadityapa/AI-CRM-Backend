@@ -215,7 +215,15 @@ def test_files_open_one_by_one_and_the_next_module_waits_for_all(db):  # noqa: F
     assert res["module_done"] is True and res["next_module"] == "CAN-TP"
     mod = learning.for_employee(db, emp.id, employee_view=True)[0]["modules"]
     assert [m["status"] for m in mod] == ["done", "open"] and mod[0]["files_done"] == 3
-    out = learning.complete_file(db, emp, mod[1]["id"], "t1")            # no test on this file → mark done
+    out = learning.complete_file(db, emp, mod[1]["id"], "t1")            # no test yet → waits, nothing moves
+    assert out["test_waiting"] is True and out["course_done"] is False
+    f1 = learning.for_employee(db, emp.id, employee_view=True)[0]["modules"][1]["files"][0]
+    assert f1["status"] == "open" and f1["test_waiting"] is True and f1["label"] == "Test being prepared"
+    tests.save(db, tp, questions=QS, pass_mark=60, file_key="t1")
+    tests.approve(db, tp, RMG, "t1")
+    assert learning.tell_test_ready(db, tp, "t1") == 1
+    t = learning.start_test(db, emp, mod[1]["id"], "t1")
+    out = learning.submit_test(db, emp, t["attempt_id"], {})
     assert out["course_done"] is True
 
 
@@ -349,3 +357,11 @@ def test_results_list_every_test_question_by_question(db):  # noqa: F811
     r0 = next(r for r in oldest["questions"] if r["id"] == first)
     assert r0["picked"] == 3 and r0["ok"] is False and r0["options"] and "correct" in r0
     assert out["summary"]["tests"] == 2 and out["summary"]["passed"] == 1 and out["summary"]["best"] == 100
+
+
+def test_video_audio_is_cut_into_small_mono_pieces():
+    from services import training_media_text as media
+    cmd = media.audio_command("ffmpeg", "in.mp4", "part%03d.mp3")
+    assert cmd[0] == "ffmpeg" and "-vn" in cmd and cmd[cmd.index("-ac") + 1] == "1"
+    assert cmd[cmd.index("-segment_time") + 1] == str(media.SEGMENT_S) and cmd[-1] == "part%03d.mp3"
+    assert media.is_media({"kind": "video"}) and not media.is_media({"kind": "pdf"})

@@ -257,6 +257,10 @@ def approve_test(module_id: int, file_key: str | None = None, db: Session = Depe
     m = lib.module_or_404(db, module_id)
     tests.approve(db, m, user, _fk(file_key))
     msg = "Test approved — employees take it now"
+    if _fk(file_key):
+        told = learning.tell_test_ready(db, m, _fk(file_key))
+        if told:
+            msg += f" · {told} employee(s) waiting on this file were told"
     if _fk(file_key) and tests.ready_for_auto_draft(db, m):
         tests.auto_draft_in_background(m.id)              # every file test approved → the module test
         msg += f" · every file test of this module is approved, so the AI is now writing the module test " \
