@@ -154,8 +154,10 @@ if command -v karnex-rolling-restart >/dev/null; then sudo karnex-rolling-restar
 else for U in $APP_UNITS; do sudo systemctl restart "$U"; done; fi
 sleep 8
 for U in $APP_UNITS; do systemctl is-active --quiet "$U" && ok "$U running" || bad "$U is NOT running (journalctl -u $U -n 80)"; done
-if sudo nginx -t 2>/tmp/nginx-t.log; then ok "nginx config valid"; sudo systemctl restart nginx && ok "nginx restarted" || bad "nginx restart failed"
-else sed 's/^/        /' /tmp/nginx-t.log; bad "nginx config INVALID — nginx left running on its old config"; fi
+NGINX_T="$(mktemp)"
+if sudo nginx -t 2>"$NGINX_T"; then ok "nginx config valid"; sudo systemctl restart nginx && ok "nginx restarted" || bad "nginx restart failed"
+else sed 's/^/        /' "$NGINX_T"; bad "nginx config INVALID — nginx left running on its old config"; fi
+rm -f "$NGINX_T"
 fi  # CHECK_ONLY
 
 echo "================ 7/7  Verify ================"
