@@ -84,6 +84,8 @@ class ProjectCreate(BaseModel):
     status: ProjectStatus = ProjectStatus.ACTIVE
     #: "TM" = timesheets; "SOW" = billed by milestone, no timesheets (0167).
     billing_model: str = Field(default="TM", pattern="^(TM|SOW)$")
+    #: INR | USD (0174) — the team's rates and the POs are in it.
+    currency: str = Field(default="INR", pattern="^(INR|USD|inr|usd)$")
     # Same policy overrides as ProjectUpdate — omitted fields seed from branch
     holidays_billable: bool | None = None
     weekoff_billable: bool | None = None
@@ -121,6 +123,7 @@ class ProjectUpdate(BaseModel):
     no_billing_period_days: int | None = Field(default=None, ge=0)
     status: ProjectStatus | None = None
     billing_model: str | None = Field(default=None, pattern="^(TM|SOW)$")
+    currency: str | None = Field(default=None, pattern="^(INR|USD|inr|usd)$")
     # §1 Leave & Holiday Billing Policy (existing override columns)
     holidays_billable: bool | None = None
     weekoff_billable: bool | None = None

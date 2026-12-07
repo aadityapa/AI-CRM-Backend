@@ -79,9 +79,16 @@ KEYS: dict[str, tuple[str, str]] = {
     "scheduler.revenue_month_close": ("", "true"),
     # Finance — an office move or a bank change must not be a code deploy.
     "finance.tds_rate_percent": ("TDS_RATE_PERCENT", "10"),
+    # 0174 — a $ project's predicted revenue in ₹ before it has an invoice.
+    "finance.usd_inr_rate": ("FINANCE_USD_INR_RATE", "84"),
     # Billing one timesheet on several POs (0141, 20 Oct 2026). Admin switches:
     # the split itself, how many parts one sheet may have (2..10), and whether a
     # PO past its end date that still has balance may be drawn (with a warning).
+    # 3 Dec 2026 — the OneDrive training folder Orbit reads (the app's secret lives
+    # only in the server env: MS_GRAPH_TENANT_ID / _CLIENT_ID / _CLIENT_SECRET).
+    "training.onedrive_owner": ("MS_GRAPH_DRIVE_OWNER", ""),
+    "training.onedrive_folder": ("MS_GRAPH_TRAINING_FOLDER", "Karnex Orbit – Training"),
+    "training.onedrive_link": ("MS_GRAPH_TRAINING_LINK", ""),
     "billing.split_po_enabled": ("", "true"),
     "billing.split_po_max_parts": ("", "10"),
     "billing.allow_expired_po": ("", "true"),
@@ -131,6 +138,10 @@ KEYS: dict[str, tuple[str, str]] = {
     # Footer strip: ONLY the website, printed as a clickable link.
     "invoice.footer_website_url": ("INVOICE_FOOTER_WEBSITE_URL", "https://www.karnex.in"),
     "invoice.footer_text": ("INVOICE_FOOTER_TEXT", ""),
+    # GST 0 % invoices (export of services under LUT, 4 Dec 2026).
+    "invoice.lut_number": ("INVOICE_LUT_NUMBER", ""),
+    "invoice.lut_note": ("INVOICE_LUT_NOTE",
+                         "Supply meant for export of services under LUT without payment of IGST"),
     # Receivable bank account on the Tax Invoice.
     "invoice.bank_name": ("INVOICE_BANK_NAME", "HDFC Bank"),
     "invoice.bank_account_name": (

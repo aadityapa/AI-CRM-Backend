@@ -76,6 +76,9 @@ def project_pos(db: Session, project: Project, today: date | None = None) -> lis
         status = _po_status(po)
         if status == POStatus.CANCELLED.value:
             continue
+        # 0174: a $ project's milestones draw $ POs only.
+        if (getattr(po, "currency", None) or "INR") != (getattr(project, "currency", None) or "INR"):
+            continue
         out.append({
             "id": po.id, "po_number": po.po_number, "status": status,
             "total_value": float(_d(po.total_value)), "balance": float(_d(po.balance_value)),
@@ -83,6 +86,7 @@ def project_pos(db: Session, project: Project, today: date | None = None) -> lis
             "end_date": po.end_date.isoformat() if po.end_date else None,
             "expired": bool(po.end_date and po.end_date < today),
             "tax_slab": float(po.tax_slab) if po.tax_slab is not None else None,
+            "currency": getattr(po, "currency", None) or "INR",
             "linked": po.id in linked,
         })
     out.sort(key=lambda p: (not p["linked"], p["status"] != POStatus.ACTIVE.value, p["expired"]))
@@ -136,6 +140,7 @@ def milestones_payload(db: Session, project: Project, today: date | None = None)
         },
         "pos": pos,
         "credit_days": days, "credit_days_source": src,
+        "currency": getattr(project, "currency", None) or "INR",
         "next_invoice_number": next_sequence_number(db, Invoice, Invoice.invoice_number, "INV"),
     }
 
@@ -228,7 +233,8 @@ def delete_milestone(db: Session, project: Project, item: POBillingPlanItem) -> 
 
 def raise_milestone_invoice(db: Session, project: Project, item: POBillingPlanItem, *,
                             invoice_number: str, invoice_date: date, due_date: date | None,
-                            po_id: int | None, round_off: bool, user_id: int | None) -> Invoice:
+                            po_id: int | None, round_off: bool, user_id: int | None,
+                            exchange_rate=None) -> Invoice:
     """Generate the tax invoice of one milestone. No commit."""
     from services.manual_invoice import LineIn, create_manual_invoice
 
@@ -252,7 +258,7 @@ def raise_milestone_invoice(db: Session, project: Project, item: POBillingPlanIt
     inv = create_manual_invoice(
         db, project_id=project.id, po=po, invoice_number=invoice_number, invoice_date=invoice_date,
         due_date=due_date, lines=[LineIn(item.description[:512], Decimal("1"), _d(item.amount))],
-        user_id=user_id, round_off=round_off, require_number=True,
+        user_id=user_id, round_off=round_off, require_number=True, exchange_rate=exchange_rate,
     )
     item.po_id = po.id
     item.invoice_id = inv.id

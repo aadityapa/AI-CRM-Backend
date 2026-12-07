@@ -192,8 +192,12 @@ def compute_karnex_gst(
     stored_grand: float | None = None,
     state_code_override: str | None = None,
     branch: CustomerBranch | None = None,
+    zero_rated: bool = False,
 ) -> dict:
     """KARNEX CGST/SGST/IGST breakdown via tax_invoice engine.
+
+    ``zero_rated`` (0173, GST 0 % on the PO — export under LUT): no tax at all,
+    whatever the buyer's state.
 
     Resolution order (shared): override → branch state → GSTIN[:2].
     Returns unrounded floats shaped for invoice detail:
@@ -206,7 +210,14 @@ def compute_karnex_gst(
     )
     line_items = list(items or [])
 
-    if not scode:
+    if zero_rated:
+        sub = sum(ti.line_amount(it) for it in line_items) if line_items else float(subtotal or 0.0)
+        result = {
+            "subtotal": sub, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_gst": 0.0,
+            "grand_total": sub, "intra": False, "buyer_state_code": scode or "",
+            "buyer_state_source": source or "", "zero_rated": True,
+        }
+    elif not scode:
         if line_items:
             sub = sum(ti.line_amount(it) for it in line_items)
         else:
@@ -266,7 +277,9 @@ def compute_karnex_gst(
     # Compatibility aliases for invoices/:id/tax-invoice (GSTSummary / TotalsPanel).
     result["sub_total"] = result["subtotal"]
     result["inter_state"] = not bool(result["intra"])
-    if result["intra"]:
+    if zero_rated:
+        result["cgst_percent"] = result["sgst_percent"] = result["igst_percent"] = 0.0
+    elif result["intra"]:
         result["cgst_percent"] = 9.0
         result["sgst_percent"] = 9.0
         result["igst_percent"] = 0.0
@@ -291,18 +304,22 @@ def karnex_gst_tax_and_grand(
     state_code_override: str | None = None,
 ) -> tuple[Decimal, Decimal, dict]:
     """Compute tax_amount + grand_total for invoice create / generate-invoice."""
+    from services.currency import is_zero_rated_slab
     project = db.get(Project, project_id)
     branch = resolve_billing_branch(db, po=po, project=project)
     items = _items_from_lines(lines)
+    zero = po is not None and is_zero_rated_slab(po.tax_slab)
     gst = compute_karnex_gst(
         branch=branch,
         state_code_override=state_code_override,
         items=items if items else None,
         subtotal=float(sub_total),
+        zero_rated=zero,
     )
     tax_amount = Decimal(str(gst["total_gst"]))
     if (
-        tax_amount == 0
+        not zero
+        and tax_amount == 0
         and not gst.get("buyer_state_code")
         and po is not None
         and po.tax_slab is not None
@@ -548,6 +565,11 @@ def apply_gst_split(po: PurchaseOrder, inter_state: bool) -> None:
     if po.tax_slab is None:
         po.sgst = po.cgst = po.igst = None
         return
+    from services.currency import is_zero_rated_slab
+    if is_zero_rated_slab(po.tax_slab):
+        # 0 % (export under LUT): there is no supply to split.
+        po.sgst = po.cgst = po.igst = Decimal("0")
+        return
     parts = tax.split_gst(po.tax_slab, inter_state=inter_state)
     po.sgst, po.cgst, po.igst = parts["sgst"], parts["cgst"], parts["igst"]
 
@@ -704,6 +726,9 @@ def release_invoice_from_po(db: Session, invoice: Invoice) -> None:
         return
     po = db.get(PurchaseOrder, invoice.po_id)
     move_po_drawdown(db, po, invoice.project_id, -po_draw_amount(invoice.sub_total))
+    # 0173 — the employee's share of the PO gets it back too.
+    from services.currency import invoice_employee_id, move_share
+    move_share(db, invoice.po_id, invoice_employee_id(db, invoice), -po_draw_amount(invoice.sub_total))
 
 
 def consume_po_for_invoice(db: Session, invoice: Invoice, po: PurchaseOrder | None, user_id: int | None) -> None:
@@ -719,14 +744,23 @@ def consume_po_for_invoice(db: Session, invoice: Invoice, po: PurchaseOrder | No
 
     Also stamps who issued the tax invoice (0144) — every path ends here.
     """
+    from services.currency import ensure_share_covers, invoice_employee_id, move_share, require_rate
+    # 0173 — a dollar tax invoice carries its rupee rate (checked before any write).
+    require_rate(invoice)
+    if po is not None:
+        from services.currency import ensure_po_matches_project
+        ensure_po_matches_project(db, po, invoice.project_id)   # 0174
+        draw = po_draw_amount(invoice.sub_total)
+        ensure_po_covers(po, draw)
+        emp_id = invoice_employee_id(db, invoice)
+        ensure_share_covers(db, po, emp_id, draw)
     if getattr(invoice, "issued_at", None) is None:
         invoice.issued_by = user_id
         invoice.issued_at = datetime.now(timezone.utc)
     if po is None:
         return
-    draw = po_draw_amount(invoice.sub_total)
-    ensure_po_covers(po, draw)
     move_po_drawdown(db, po, invoice.project_id, draw)
+    move_share(db, po.id, emp_id, draw)
     db.flush()
     log_invoice_created_on_po(db, po, invoice, user_id)
 
@@ -849,6 +883,11 @@ def po_commercial_block(po: PurchaseOrder) -> dict:
     }
 
 
+def _zero(tax_slab) -> bool:
+    from services.currency import is_zero_rated_slab
+    return is_zero_rated_slab(tax_slab)
+
+
 def serialize_po(po: PurchaseOrder, detail: bool = False, db: Session | None = None) -> dict:
     data = {
         "id": po.id,
@@ -876,6 +915,9 @@ def serialize_po(po: PurchaseOrder, detail: bool = False, db: Session | None = N
         "balance_value": _num(po.balance_value),
         "status": _ev(po.status),
         "renewed_from_po_id": getattr(po, "renewed_from_po_id", None),
+        # 0173 — the PO's currency and GST 0 % (export under LUT).
+        "currency": (getattr(po, "currency", None) or "INR"),
+        "zero_rated": _zero(po.tax_slab),
     }
     if detail:
         data["allocations"] = [serialize_allocation(a) for a in po.allocations]
@@ -900,6 +942,8 @@ def serialize_po(po: PurchaseOrder, detail: bool = False, db: Session | None = N
             data["billing_branch"] = _branch_out(billing)
             data["delivery_branch"] = _branch_out(delivery)
             data["contact"] = _contact_out(contact)
+            from services.currency import serialize_shares
+            data["employee_shares"] = serialize_shares(db, po)
             if getattr(po, "employee_id", None):
                 from models import Employee
                 emp = db.get(Employee, po.employee_id)
@@ -1100,7 +1144,15 @@ def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None
         "invoice_format": normalize_invoice_format(invoice.invoice_format),
         "returned_reason": invoice.returned_reason,
         "returned_at": _iso(invoice.returned_at),
+        # 0173 — currency, the rupee rate typed at tax-invoice time, GST 0 %.
+        "currency": (getattr(invoice, "currency", None) or "INR"),
+        "exchange_rate": _num(invoice.exchange_rate) if getattr(invoice, "exchange_rate", None) is not None else None,
+        "zero_rated": bool(getattr(invoice, "zero_rated", False)),
     }
+    from services.currency import is_foreign, to_inr
+    if is_foreign(data["currency"]) and data["exchange_rate"]:
+        data["grand_total_inr"] = float(to_inr(invoice.grand_total, data["currency"], invoice.exchange_rate))
+        data["sub_total_inr"] = float(to_inr(invoice.sub_total, data["currency"], invoice.exchange_rate))
     if detail:
         from services.company_invoice_config import get_bank_details, get_seller_details
 
@@ -1277,7 +1329,11 @@ def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None
             subtotal=_num(invoice.sub_total) or 0.0,
             stored_tax=_num(invoice.tax_amount),
             stored_grand=(_num(invoice.grand_total) or 0.0) - (_num(invoice.round_off) or 0.0),
+            zero_rated=bool(getattr(invoice, "zero_rated", False)),
         )
+        if data["zero_rated"]:
+            from services.currency import lut_details, lut_line
+            data["lut"] = {**lut_details(), "line": lut_line()}
         if invoice.round_off is not None:
             # The on-screen sheet prints a "Round Off" line and the rounded total.
             data["gst"]["round_off"] = _num(invoice.round_off)
@@ -1287,6 +1343,16 @@ def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None
             # Admin / CEO typed the amounts (0159) — the sheet prints exactly those.
             from services.invoice_amounts import gst_block_with_override
             data["gst"] = gst_block_with_override(data["gst"], ov)
+        # 0173 — a dollar invoice's column labels say USD, never INR / Rs.
+        if is_foreign(data["currency"]):
+            code = data["currency"]
+            def _relabel(v):
+                return str(v).replace("INR", code).replace("Rs.", code).replace("₹", code) if isinstance(v, str) else v
+            data["qty_label"] = _relabel(data.get("qty_label"))
+            data["rate_label"] = _relabel(data.get("rate_label"))
+            bill = data.get("billing")
+            if isinstance(bill, dict) and isinstance(bill.get("columns"), dict):
+                bill["columns"] = {k: _relabel(v) for k, v in bill["columns"].items()}
         # Mirror resolved code at top level so the invoice header can always show it.
         data["resolved_state_code"] = data["gst"].get("buyer_state_code") or None
         data["resolved_state_source"] = data["gst"].get("buyer_state_source") or None
@@ -1499,3 +1565,11 @@ def po_invoice_rows(db: Session, po: PurchaseOrder) -> list[dict]:
             "tds_balance": _num(tds.tds_balance) if tds else None,
         })
     return rows
+
+
+# 0173 — invoices take their PO's currency and GST 0 % at insert, on every path.
+try:  # pragma: no cover - registration only
+    from services.currency import register_listeners as _register_currency_listeners
+    _register_currency_listeners()
+except Exception:  # noqa: BLE001
+    pass

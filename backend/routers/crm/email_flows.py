@@ -413,6 +413,17 @@ EVENTS: list[dict] = [
      "description": "Once a week to each TA: how many of their candidates have a CV older than 6 months or "
                     "notice / CTC not confirmed for 90 days.",
      "default_roles": []},
+    {"event": "training.assigned",
+     "label": "Training given — the employee is told",
+     "description": "Sent to the employee when RMG / GM or their Report Manager gives them a course (or more "
+                    "modules of one): the course, how many modules, the due date, and a link to My Workspace "
+                    "▸ Training. Only that person receives it.",
+     "default_roles": []},
+    {"event": "training.module_done",
+     "label": "Training test submitted — RMG / manager told",
+     "description": "Sent to whoever gave the training and to the employee's Report Manager when the employee "
+                    "submits a module test: the module, the score and whether they passed.",
+     "default_roles": []},
     {"event": "employee.task_assigned",
      "label": "Task from RMG — the employee is told",
      "description": "Sent to the employee (their own login) when RMG / GM assign them a task on "

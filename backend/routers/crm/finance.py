@@ -54,6 +54,7 @@ from schemas.finance import (
     TdsCreateIn,
     TdsPaymentIn,
 )
+from services import currency as _currency
 from services import tax
 from services.crm_common import log_activity, next_sequence_number, paginate, save_upload
 from services.invoice_format import format_summary, normalize_invoice_format
@@ -175,12 +176,17 @@ def create_purchase_order(body: PurchaseOrderCreate, db: Session = Depends(get_c
         status=POStatus.ACTIVE,
         billing_address_snapshot=_address_snapshot_dict(body.billing_address),
         delivery_address_snapshot=_address_snapshot_dict(body.delivery_address),
+        currency=_currency.clean_currency(body.currency),
     )
     apply_gst_split(po, body.inter_state)
     db.add(po)
     db.flush()
+    if body.employee_shares:
+        _currency.set_shares(db, po, [s.model_dump() for s in body.employee_shares])
+        db.flush()
     log_po_activity(db, po.id, user.id, "PO_CREATED",
-                    comment=f"Purchase order {po.po_number} created")
+                    comment=f"Purchase order {po.po_number} created"
+                            + (f" in {po.currency}" if po.currency != "INR" else ""))
     db.commit()
     db.refresh(po)
     return envelope(serialize_po(po, detail=True, db=db), "Purchase order created")
@@ -388,6 +394,14 @@ def update_purchase_order(po_id: int, body: PurchaseOrderUpdate,
         # Recompute balance through the tax layer (delta 0 re-derives balance/status).
         tax.apply_po_consumption(po, 0)
 
+    if "currency" in data and data["currency"] is not None:
+        new_cur = _currency.clean_currency(data["currency"])
+        if new_cur != (po.currency or "INR"):
+            if po.invoices:
+                raise HTTPException(status_code=400, detail=(
+                    f"Cannot change the currency: {len(po.invoices)} invoice(s) exist on this PO"))
+            po.currency = new_cur
+
     if "tax_slab" in data or "inter_state" in data:
         if "tax_slab" in data:
             po.tax_slab = data["tax_slab"]
@@ -400,6 +414,12 @@ def update_purchase_order(po_id: int, body: PurchaseOrderUpdate,
         po.billing_address_snapshot = _address_snapshot_dict(data["billing_address"])
     if "delivery_address" in data:
         po.delivery_address_snapshot = _address_snapshot_dict(data["delivery_address"])
+    if body.employee_shares is not None:
+        _currency.set_shares(db, po, [s.model_dump() for s in body.employee_shares])
+    elif "total_value" in data and po.employee_shares:
+        # A smaller PO value must still hold the shares already set.
+        _currency.plan_shares([{"employee_id": s.employee_id, "amount": s.amount}
+                               for s in po.employee_shares], po.total_value)
 
     changed = ", ".join(sorted(data.keys())) or "nothing"
     log_po_activity(db, po.id, user.id, "PO_UPDATED",
@@ -431,6 +451,8 @@ def allocate_project(po_id: int, body: AllocationIn, db: Session = Depends(get_c
                      user: CurrentUser = Depends(PO_WRITE)):
     po = get_po_or_404(db, po_id)
     get_project_or_404(db, body.project_id)
+    from services.currency import ensure_po_matches_project
+    ensure_po_matches_project(db, po, body.project_id)   # 0174
 
     allocated_sum = db.execute(
         select(func.coalesce(func.sum(POProjectAllocation.allocated_amount), 0))
@@ -572,6 +594,7 @@ def renew_purchase_order(po_id: int, body: PurchaseOrderRenewIn,
         billing_address_snapshot=old.billing_address_snapshot,
         delivery_address_snapshot=old.delivery_address_snapshot,
         renewed_from_po_id=old.id,
+        currency=getattr(old, "currency", None) or "INR",
     )
     apply_gst_split(new, bool(inter_state))
     db.add(new)
@@ -704,7 +727,7 @@ def create_invoice(body: InvoiceCreate, db: Session = Depends(get_crm_db),
         db, project_id=body.project_id, po=po, invoice_number=body.invoice_number,
         invoice_date=body.invoice_date, due_date=body.due_date, lines=lines,
         sub_total=body.sub_total, user_id=user.id, round_off=bool(body.round_off),
-        require_number=False,
+        require_number=False, exchange_rate=body.exchange_rate,
     )
     db.commit()
     db.refresh(invoice)
@@ -1475,6 +1498,7 @@ def update_invoice(invoice_id: int, body: InvoiceUpdate, db: Session = Depends(g
             items=[{"billing_hours": float(l.qty or 0), "rate_per_hour": float(l.rate or 0)}
                    for l in invoice.lines],
             subtotal=float(invoice.sub_total or 0),
+            zero_rated=bool(getattr(invoice, "zero_rated", False)),
         )
         apply_invoice_gst_totals(invoice, gst)
         db.add(invoice)
@@ -1507,6 +1531,7 @@ def convert_proforma(invoice_id: int, body: ConvertProformaIn | None = None,
         invoice_number=body.invoice_number if body else None,
         invoice_date=body.invoice_date if body else None,
         round_off=body.round_off if body else None,
+        exchange_rate=body.exchange_rate if body else None,
     )
     log_timesheet_activity(db, invoice, user.id, "INVOICE_GENERATED",
                            f"Original invoice {invoice.invoice_number} generated from proforma "
@@ -1588,6 +1613,7 @@ def generate_invoice_pdf_endpoint(invoice_id: int, db: Session = Depends(get_crm
         items=[{"billing_hours": float(l.qty or 0), "rate_per_hour": float(l.rate or 0)}
                for l in invoice.lines],
         subtotal=float(invoice.sub_total or 0),
+        zero_rated=bool(getattr(invoice, "zero_rated", False)),
     )
     tax_lines: list = []
     if gst.get("intra"):

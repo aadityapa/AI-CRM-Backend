@@ -420,7 +420,8 @@ def return_to_gm(db: Session, invoice: Invoice, actor, reason: str) -> Invoice:
 def convert_to_tax_invoice(db: Session, invoice: Invoice, actor, *,
                            invoice_number: str | None = None,
                            invoice_date: date | None = None,
-                           round_off: bool | None = None) -> Invoice:
+                           round_off: bool | None = None,
+                           exchange_rate=None) -> Invoice:
     """Finance turns the reviewed Proforma into the original tax invoice.
 
     In place, not a copy: the id, lines, GST and PO link stay, so every link
@@ -443,6 +444,15 @@ def convert_to_tax_invoice(db: Session, invoice: Invoice, actor, *,
     # Every check BEFORE the first write: a refused conversion must leave the
     # Proforma exactly as it was, even inside a session nobody rolls back.
     ensure_po_covers(po, po_draw_amount(invoice.sub_total))   # base value, not incl. GST
+    # 0173 — a dollar invoice needs its rupee rate; a PO divided between
+    # employees needs this person's share to cover it.
+    from services import currency as _cur
+    rate = _cur.clean_rate(exchange_rate)
+    if _cur.is_foreign(invoice) and rate is None and not invoice.exchange_rate:
+        _cur.require_rate(invoice)
+    _cur.ensure_share_covers(db, po, _cur.invoice_employee_id(db, invoice), po_draw_amount(invoice.sub_total))
+    if rate is not None:
+        _cur.apply_rate(invoice, rate)
 
     pi = invoice.proforma_number or invoice.invoice_number
     invoice.proforma_number = None

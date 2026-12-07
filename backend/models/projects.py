@@ -102,6 +102,9 @@ class Project(Base):
     #: approved timesheets; "SOW" = statement of work, by milestone — no
     #: timesheets, each milestone is invoiced (services/project_milestones.py).
     billing_model = sa.Column(sa.String(8), nullable=False, server_default="TM")
+    #: The currency the project bills in (0174, 5 Dec 2026): INR | USD. The team's
+    #: rates are in it; invoices draw POs of the same currency.
+    currency = sa.Column(sa.String(3), nullable=False, server_default="INR")
 
     employees = relationship("ProjectEmployee", back_populates="project", cascade="all, delete-orphan")
     communication_matrix = relationship("ProjectCommunicationMatrix", back_populates="project",

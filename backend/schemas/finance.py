@@ -20,6 +20,12 @@ class AddressSnapshotIn(BaseModel):
     country: str | None = Field(default=None, max_length=128)
 
 
+class EmployeeShareIn(BaseModel):
+    """0173 — one employee's share of a PO divided between people (before GST)."""
+    employee_id: int
+    amount: Decimal = Field(gt=0)
+
+
 class PurchaseOrderCreate(BaseModel):
     po_number: str | None = Field(default=None, max_length=64)
     customer_id: int
@@ -38,6 +44,10 @@ class PurchaseOrderCreate(BaseModel):
     total_value: Decimal = Field(gt=0)
     billing_address: AddressSnapshotIn | None = None
     delivery_address: AddressSnapshotIn | None = None
+    #: 0173 — "INR" | "USD".
+    currency: str | None = Field(default=None, max_length=8)
+    #: 0173 — the PO divided between employees (empty / null = not divided).
+    employee_shares: list[EmployeeShareIn] | None = None
 
 
 class PurchaseOrderUpdate(BaseModel):
@@ -60,6 +70,9 @@ class PurchaseOrderUpdate(BaseModel):
     total_value: Decimal | None = Field(default=None, gt=0)
     billing_address: AddressSnapshotIn | None = None
     delivery_address: AddressSnapshotIn | None = None
+    currency: str | None = Field(default=None, max_length=8)
+    #: A list REPLACES the shares; [] = not divided; omitted = unchanged.
+    employee_shares: list[EmployeeShareIn] | None = None
 
 
 class PurchaseOrderRenewIn(BaseModel):
@@ -139,6 +152,8 @@ class InvoiceCreate(BaseModel):
     lines: list[InvoiceLineIn] | None = None
     #: Round the grand total to the rupee (30 Nov 2026).
     round_off: bool = False
+    #: 0173 — rupees per 1 unit on a dollar PO's invoice (required there).
+    exchange_rate: Decimal | None = Field(default=None, gt=0)
 
 
 class InvoiceUpdate(BaseModel):
@@ -162,6 +177,8 @@ class ConvertProformaIn(BaseModel):
     invoice_date: date | None = None
     #: Round off to the nearest rupee (5 Oct 2026). None = keep the Proforma's choice.
     round_off: bool | None = None
+    #: 0173 — rupees per 1 unit when the PO is in dollars (required then).
+    exchange_rate: Decimal | None = Field(default=None, gt=0)
 
 
 class PaymentIn(BaseModel):

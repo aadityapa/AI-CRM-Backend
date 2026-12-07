@@ -134,6 +134,8 @@ class ReceiptIn(BaseModel):
     #: Orbit (20 Nov 2026) — set aside; only the rest is mapped / on account.
     prior_period_amount: Decimal | None = Field(default=None, ge=0)
     prior_period_note: str | None = Field(default=None, max_length=1000)
+    #: 0173 — "INR" | "USD". Blank = the ticked invoices' currency, else INR.
+    currency: str | None = Field(default=None, max_length=8)
 
 
 class ProofIn(BaseModel):
@@ -288,6 +290,8 @@ def _invoice_brief(db: Session, invoices: list[Invoice]) -> list[dict]:
         "month": (facets.get(i.id) or {}).get("month"),
         "month_label": (facets.get(i.id) or {}).get("month_label"),
         "due_date": i.due_date.isoformat() if getattr(i, "due_date", None) else None,
+        "currency": getattr(i, "currency", None) or "INR",
+        "zero_rated": bool(getattr(i, "zero_rated", False)),
     } for i in invoices]
 
 
@@ -325,6 +329,7 @@ def _serialize(db: Session, r: CustomerReceipt, customer_name: str | None = None
         "reference_number": r.reference_number,
         "notes": r.notes,
         "unallocated_amount": float(r.unallocated_amount or 0),
+        "currency": getattr(r, "currency", None) or "INR",
         # The earlier-financial-year part set aside (0154) — never mapped, never counted.
         "prior_period_amount": float(getattr(r, "prior_period_amount", 0) or 0),
         "prior_period_note": getattr(r, "prior_period_note", None),
@@ -790,7 +795,17 @@ def create_receipt(body: ReceiptIn, db: Session = Depends(get_crm_db),
         raise HTTPException(status_code=400,
                             detail="The earlier-year part must be less than the amount received — "
                                    "a credit only for earlier years need not be recorded here")
+    # 0173 — money in one currency pays invoices in that currency only.
+    from services.currency import clean_currency
+    inv_curs = {(getattr(i, "currency", None) or "INR") for i in invoices}
+    if len(inv_curs) > 1:
+        raise HTTPException(status_code=400, detail="Tick invoices in one currency — INR and USD invoices cannot share a received amount")
+    currency = clean_currency(body.currency, default=(next(iter(inv_curs)) if inv_curs else "INR"))
+    if inv_curs and currency not in inv_curs:
+        raise HTTPException(status_code=400, detail=(
+            f"This amount is in {currency} but the ticked invoices are in {next(iter(inv_curs))}"))
     receipt = CustomerReceipt(
+        currency=currency,
         customer_id=body.customer_id, branch_id=getattr(branch, "id", None),
         prior_period_amount=prior,
         prior_period_note=((body.prior_period_note or "").strip() or None) if prior > 0 else None,
@@ -1051,6 +1066,12 @@ def allocate_receipt(receipt_id: int, body: AllocateIn, db: Session = Depends(ge
                 if getattr(i.kind, "value", i.kind) == InvoiceKind.PROFORMA.value]
     if proforma:
         raise HTTPException(status_code=400, detail=f"A Proforma takes no money: {', '.join(proforma)}")
+    # 0173 — one currency per received amount.
+    rc_cur = getattr(receipt, "currency", None) or "INR"
+    other_cur = [i.invoice_number or f"#{i.id}" for i in invoices if (getattr(i, "currency", None) or "INR") != rc_cur]
+    if other_cur:
+        raise HTTPException(status_code=400, detail=(
+            f"This received amount is in {rc_cur}; these invoices are in another currency: {', '.join(other_cur)}"))
     # One receipt = one branch.
     from services.invoice_facets import invoice_facets
     facets = invoice_facets(db, invoices)

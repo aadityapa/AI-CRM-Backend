@@ -1,0 +1,162 @@
+"""The employee's training and the Report Manager's view (3 Dec 2026).
+See `services/training_learning.py`. Every route answers for the caller's own
+Employees record (My Workspace login); the team routes only for people under the
+caller (`employee_team.member` — 404 otherwise).
+
+    GET  /api/my-workspace/learning                          my courses, module by module
+    POST /api/my-workspace/learning/progress/{id}/open       I opened the module (files signed)
+    POST /api/my-workspace/learning/progress/{id}/complete   a module with no files and no test
+    POST /api/my-workspace/learning/progress/{id}/files/{key}/open      I opened this file
+    POST /api/my-workspace/learning/progress/{id}/files/{key}/complete  a file with no test → done
+    POST /api/my-workspace/learning/progress/{id}/test[?file_key=]      start a file's test (or the
+                                                             module's final test) → questions (no answers)
+    POST /api/my-workspace/learning/attempts/{id}            {answers: {question id: option}} → result
+    GET  /api/my-workspace/learning/catalogue                courses to give (managers only)
+    GET  /api/my-workspace/learning/team/{employee_id}       a team member's training
+    POST /api/my-workspace/learning/team/{employee_id}       give them a course / modules
+    GET  /api/my-workspace/learning/team/{employee_id}/results  their tests, question by question
+    DELETE /api/my-workspace/learning/team/assignments/{id}  cancel what I gave
+"""
+from __future__ import annotations
+
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from crm_deps import CurrentUser, gated_read, gated_write, get_crm_db
+from models.training_library import TrainingAssignment
+from routers.crm.my_workspace import _me
+from schemas.common import envelope
+from services import employee_team as team
+from services import training_learning as learning
+from services import training_library as lib
+
+router = APIRouter(prefix="/api/my-workspace/learning", tags=["CRM: My Workspace — training"])
+
+READ = gated_read("my-workspace")
+WRITE = gated_write("my-workspace")
+
+
+class AttemptIn(BaseModel):
+    answers: dict[str, int | None] = Field(default_factory=dict)
+
+
+class TeamAssignIn(BaseModel):
+    course_id: int
+    module_ids: list[int] | None = None
+    due_date: date | None = None
+    note: str | None = Field(default=None, max_length=2000)
+    require_pass: bool = False
+
+
+def _manager(db: Session, user):
+    me = _me(db, user)
+    if not team.is_manager(db, me):
+        raise HTTPException(status_code=403, detail="Only a reporting manager gives training from My Team.")
+    return me
+
+
+@router.get("")
+def my_learning(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    me = _me(db, user)
+    rows = learning.for_employee(db, me.id, employee_view=True)
+    return envelope(data=rows, meta={"summary": learning.summary(rows)})
+
+
+@router.post("/progress/{progress_id}/open")
+def open_module(progress_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    return envelope(data=learning.open_module(db, _me(db, user), progress_id))
+
+
+@router.post("/progress/{progress_id}/complete")
+def complete(progress_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    learning.complete_module(db, _me(db, user), progress_id)
+    return envelope(data=None, message="Module done — the next one is open")
+
+
+@router.post("/progress/{progress_id}/files/{key}/open")
+def open_file(progress_id: int, key: str, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    return envelope(data=learning.open_file(db, _me(db, user), progress_id, key))
+
+
+@router.post("/progress/{progress_id}/files/{key}/complete")
+def complete_file(progress_id: int, key: str, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    out = learning.complete_file(db, _me(db, user), progress_id, key)
+    return envelope(data=out, message=_next_words(out))
+
+
+@router.post("/progress/{progress_id}/test")
+def start_test(progress_id: int, file_key: str | None = None, db: Session = Depends(get_crm_db),
+               user: CurrentUser = Depends(WRITE)):
+    return envelope(data=learning.start_test(db, _me(db, user), progress_id, (file_key or "").strip() or None))
+
+
+def _next_words(out: dict) -> str:
+    if out.get("course_done"):
+        return "Course complete — well done"
+    if out.get("next_file"):
+        return f"Done — \"{out['next_file']}\" is open now"
+    if out.get("module_test_next"):
+        return "Every file done — the module test is open now"
+    if out.get("next_module"):
+        return f"Module done — \"{out['next_module']}\" is open now"
+    return "Saved"
+
+
+@router.post("/attempts/{attempt_id}")
+def submit(attempt_id: int, body: AttemptIn, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    out = learning.submit_test(db, _me(db, user), attempt_id, body.answers)
+    return envelope(data=out, message=f"You scored {out['score']:.0f}% · {_next_words(out)}")
+
+
+@router.get("/catalogue")
+def catalogue(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    _manager(db, user)
+    return envelope(data=learning.catalogue(db))
+
+
+@router.get("/team/{employee_id}")
+def member_training(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    me = _me(db, user)
+    team.member(db, me, employee_id)
+    rows = learning.for_employee(db, employee_id, employee_view=False)
+    att = learning.attempts_for(db, [m["id"] for r in rows for m in r["modules"]])
+    for r in rows:
+        for m in r["modules"]:
+            m["history"] = att.get(m["id"], [])
+    return envelope(data=rows, meta={"summary": learning.summary(rows), "my_user_id": user.id})
+
+
+@router.get("/team/{employee_id}/results")
+def member_results(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    """A team member's tests, question by question (the Reporting Manager)."""
+    me = _me(db, user)
+    team.member(db, me, employee_id)
+    out = learning.test_results(db, employee_id)
+    return envelope(data=out["tests"], meta={"summary": out["summary"]})
+
+
+@router.post("/team/{employee_id}")
+def give_training(employee_id: int, body: TeamAssignIn, db: Session = Depends(get_crm_db),
+                  user: CurrentUser = Depends(WRITE)):
+    me = _manager(db, user)
+    emp = team.member(db, me, employee_id)
+    a = learning.assign(db, user, emp, lib.course_or_404(db, body.course_id), module_ids=body.module_ids,
+                        due_date=body.due_date, note=body.note, require_pass=body.require_pass,
+                        assigned_as="manager")
+    return envelope(data={"id": a.id}, message=f"{a.title} given to {learning._name(emp)}")
+
+
+@router.delete("/team/assignments/{assignment_id}")
+def cancel(assignment_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    me = _manager(db, user)
+    a = db.get(TrainingAssignment, assignment_id)
+    if not a:
+        raise HTTPException(status_code=404, detail="Training not found")
+    team.member(db, me, a.employee_id)
+    if a.assigned_by != user.id:
+        raise HTTPException(status_code=403, detail="Only the person who gave this training (or RMG) can cancel it.")
+    learning.cancel(db, a)
+    return envelope(data=None, message="Training cancelled")

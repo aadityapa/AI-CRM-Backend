@@ -116,6 +116,9 @@ def record_payment(db: Session, invoice: Invoice, *, payment_date, amount, payme
         if not _branch_ok(receipt, inv_branch_id):
             raise HTTPException(status_code=400,
                                 detail=f"That received amount was paid by another branch, not {inv_branch_name}")
+        if (getattr(receipt, "currency", None) or "INR") != (getattr(invoice, "currency", None) or "INR"):
+            raise HTTPException(status_code=400, detail=(
+                f"That received amount is in {receipt.currency}; this invoice is in {invoice.currency}"))
         if amount > _d(receipt.unallocated_amount):
             raise HTTPException(status_code=400,
                                 detail=f"Only {float(_d(receipt.unallocated_amount)):,.2f} of that received "
@@ -140,6 +143,7 @@ def record_payment(db: Session, invoice: Invoice, *, payment_date, amount, payme
         if proof and (not proof.startswith("/api/crm-files/") or ".." in proof):
             proof = None
         receipt = CustomerReceipt(
+            currency=getattr(invoice, "currency", None) or "INR",
             customer_id=cid, branch_id=inv_branch_id, received_date=payment_date, amount=amount,
             payment_mode=payment_mode or None, reference_number=ref, notes=note,
             unallocated_amount=Decimal("0"), tds_total=Decimal("0"), created_by=uid,

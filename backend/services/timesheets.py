@@ -1761,6 +1761,9 @@ def timesheet_detail_out(db: Session, ts: Timesheet, entries: list[TimesheetEntr
                                                 pe=pe, project=project)
     data["customer_id"] = customer.id if customer else None
     data["customer_name"] = customer.name if customer else None
+    # 0174 — the project's currency: rates, the invoice preview and the Proforma
+    # are in it (a VinFast project bills in US dollars).
+    data["currency"] = (getattr(project, "currency", None) or "INR").upper() if project else "INR"
     data["branch_id"] = branch.id if branch else None
     data["branch_name"] = branch.branch_name if branch else None
     # Only flag when opp points at a foreign-customer branch and we refuse to show it.

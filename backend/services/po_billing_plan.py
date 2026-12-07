@@ -164,6 +164,7 @@ def plan_payload(db: Session, po: PurchaseOrder, today: date | None = None) -> d
             "start_date": po.start_date.isoformat() if po.start_date else None,
             "end_date": po.end_date.isoformat() if po.end_date else None,
             "tax_slab": float(po.tax_slab) if po.tax_slab is not None else None,
+            "currency": getattr(po, "currency", None) or "INR",
             "status": getattr(po.status, "value", po.status),
         },
         "items": rows,
@@ -266,7 +267,8 @@ def save_plan(db: Session, po: PurchaseOrder, raw_items, user_id: int | None) ->
 
 def raise_invoice(db: Session, po: PurchaseOrder, item: POBillingPlanItem, *, invoice_number: str,
                   invoice_date: date, due_date: date | None, description: str | None,
-                  amount, project_id: int | None, round_off: bool, user_id: int | None) -> Invoice:
+                  amount, project_id: int | None, round_off: bool, user_id: int | None,
+                  exchange_rate=None) -> Invoice:
     """Create the tax invoice for one plan row. No commit."""
     from services.manual_invoice import LineIn, create_manual_invoice
 
@@ -278,14 +280,14 @@ def raise_invoice(db: Session, po: PurchaseOrder, item: POBillingPlanItem, *, in
     pid = project_for(db, po, item, project_id)
     amt = _d(amount if amount not in (None, "") else item.amount)
     if amt <= 0:
-        raise HTTPException(status_code=400, detail="The amount must be more than ₹0")
+        raise HTTPException(status_code=400, detail="The amount must be more than 0")
     desc = " ".join(str(description or item.description or "").split())
     if not desc:
         raise HTTPException(status_code=400, detail="Write what this invoice is for")
     inv = create_manual_invoice(
         db, project_id=pid, po=po, invoice_number=invoice_number, invoice_date=invoice_date,
         due_date=due_date, lines=[LineIn(desc[:512], Decimal("1"), amt)], user_id=user_id,
-        round_off=round_off, require_number=True,
+        round_off=round_off, require_number=True, exchange_rate=exchange_rate,
     )
     item.invoice_id = inv.id
     item.project_id = item.project_id or pid

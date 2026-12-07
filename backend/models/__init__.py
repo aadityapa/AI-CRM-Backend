@@ -42,7 +42,7 @@ from models.timesheets import (  # noqa: F401
 from models.finance import (  # noqa: F401
     CompanyBankAccount, CreditNote, CreditNoteLine, CustomerReceipt, Expense, Invoice, InvoiceLine, InvoicePayment, InvoiceRevision,
     InvoiceRevisionStatus, PaymentStatus, POActivityLog,
-    POProjectAllocation, POStatus, POType, PurchaseOrder, TdsPayment, TdsReceipt, TdsRecord, TdsStatus,
+    POEmployeeShare, POProjectAllocation, POStatus, POType, PurchaseOrder, TdsPayment, TdsReceipt, TdsRecord, TdsStatus,
 )
 from models.hr import (  # noqa: F401
     Employee, EmployeeEducation, EmployeeExperienceDetail, EmployeeLeaveBalance,
@@ -73,3 +73,7 @@ from models.training import CandidateMerge, TrainingInterview, TrainingPlan  # n
 from models.joining_documents import EmployeeJoiningDocument, JoiningDocumentType  # noqa: F401
 from models.employee_portal import EmployeeCareerEntry, EmployeeReferral  # noqa: F401
 from models.po_billing import POBillingPlanItem  # noqa: F401
+from models.training_library import (  # noqa: F401
+    TrainingAssessment, TrainingAssignment, TrainingAttempt, TrainingCourse, TrainingFileProgress, TrainingModule,
+    TrainingProgress,
+)

@@ -218,6 +218,11 @@ def map_money(body: MapIn, db: Session = Depends(get_crm_db), user: CurrentUser 
     if set(ids) - ok:
         raise HTTPException(status_code=400, detail=f"Not invoices of {customer.name}")
     by_id = {i.id: i for i in invoices}
+    # 0173 — one currency per mapping.
+    _curs = {(getattr(i, "currency", None) or "INR") for i in invoices}
+    if len(_curs) > 1:
+        raise HTTPException(status_code=400, detail="Tick invoices in one currency — INR and USD cannot be mapped together")
+    _cur = next(iter(_curs)) if _curs else "INR"
     cash_items = [it for it in body.items if it.cash]
     tds_items = [it for it in body.items if it.tds]
     if not cash_items and not tds_items:
@@ -285,6 +290,10 @@ def map_money(body: MapIn, db: Session = Depends(get_crm_db), user: CurrentUser 
             if receipt is None or receipt.customer_id != customer.id:
                 db.rollback()
                 raise HTTPException(status_code=400, detail=f"That received amount is not {customer.name}'s")
+            if (getattr(receipt, "currency", None) or "INR") != _cur:
+                db.rollback()
+                raise HTTPException(status_code=400, detail=(
+                    f"That received amount is in {receipt.currency}; the invoices are in {_cur}"))
         elif body.new_receipt:
             nr = body.new_receipt
             if nr.payment_mode and nr.payment_mode not in PAYMENT_MODES:
@@ -296,6 +305,7 @@ def map_money(body: MapIn, db: Session = Depends(get_crm_db), user: CurrentUser 
                                     detail=f"The new received amount ({float(nr.amount):,.2f}) is less than the "
                                            f"cash typed on the invoices ({float(need):,.2f})")
             receipt = CustomerReceipt(
+                currency=_cur,
                 customer_id=customer.id, branch_id=branch_id, received_date=nr.received_date,
                 amount=_d(nr.amount), unallocated_amount=_d(nr.amount),
                 payment_mode=nr.payment_mode or None,

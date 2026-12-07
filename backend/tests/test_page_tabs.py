@@ -26,7 +26,7 @@ def test_every_page_is_a_tab_and_new_sub_tabs_are_listed():
     for p in PAGES:
         assert p in TABS
     assert set(SUB_TABS["dashboard"]) == {"finance", "customer", "sales", "people", "billing", "approvals"}
-    assert set(SUB_TABS["bench"]) == {"bench", "deployed", "groups", "insights", "training"}
+    assert set(SUB_TABS["bench"]) == {"bench", "deployed", "groups", "insights", "training", "courses"}
     assert set(SUB_TABS["my-workspace"]) == {"home", "opportunities", "applications", "interviews", "training",
                                              "today", "tasks", "resume", "history", "referrals", "team"}
     assert "tab:tds-receipts" in FIELDS_BY_TAB["customers"]

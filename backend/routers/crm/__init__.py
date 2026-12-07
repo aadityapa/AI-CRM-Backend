@@ -24,7 +24,7 @@ _MODULES: tuple[str, ...] = (
     "reports", "apply", "template_requests", "slots", "outreach", "holidays",
     "leave_policies", "leave_applications", "ai_assist", "email_outbox", "email_flows",
     "payroll", "rate_cards", "activity_log", "public_invoice", "customer_receipts", "tds_receipts", "receipt_mapping", "bank_accounts", "invoice_revisions", "backup", "support", "custom_roles",
-    "screening_desk", "ai_costs", "my_interviews", "candidate_resumes", "talent_pool", "public_talent_pool", "public_careers", "expenses", "bench", "my_workspace", "training", "public_resume", "joining_documents", "employee_career", "po_billing_plan", "project_milestones",
+    "screening_desk", "ai_costs", "my_interviews", "candidate_resumes", "talent_pool", "public_talent_pool", "public_careers", "expenses", "bench", "my_workspace", "training", "public_resume", "joining_documents", "employee_career", "po_billing_plan", "project_milestones", "training_library", "learning",
 )
 
 
@@ -55,6 +55,9 @@ def register_crm_routers(app) -> None:
         # Flat education/experience row routes for the Employees master form
         # (PUT/DELETE /api/education/{id}, /api/experience/{id} + certificate uploads).
         app.include_router(loaded["employees"].subform_router)
+    if "training_library" in loaded:
+        # Signed file links for training material (no login — the signature is the proof).
+        app.include_router(loaded["training_library"].files_router)
 
     if failed:
         # Loud and specific: the previous one-line "routers failed to register"

@@ -379,7 +379,7 @@ SUB_TABS: dict[str, dict[str, str]] = {
     },
     "bench": {
         "bench": "Bench", "deployed": "Deployed", "groups": "Groups",
-        "insights": "Insights", "training": "Training",
+        "insights": "Insights", "training": "Training", "courses": "Courses (training library)",
     },
     # 25 Nov 2026: the employee portal adds Home, Open positions, AI interviews,
     # Applications and Training beside the first four.

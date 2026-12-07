@@ -1,0 +1,778 @@
+"""Who learns what — training given to an employee, file by file (3 Dec 2026; per-file
+rule 4 Dec 2026).
+
+* RMG / GM (Bench & Deployed) or the employee's Report Manager (My Team — their own
+  people only) give a course, or some of its modules, with a due date: `assign`.
+  Giving the same course again adds the modules not yet given.
+* Inside a module the employee works through the files IN ORDER (natural name order:
+  "DAY2" before "DAY10"). Only the first file is open; each next file opens when the
+  one before is DONE — its test submitted (pass OR fail, user rule "for now";
+  `require_pass` on the assignment makes only a pass count) or, for a file with no
+  approved test, "Mark as done". A locked file is listed without a link.
+* A module is DONE when every file is done and, if the module also has a final test
+  (`file_key` NULL), that test was taken; a module with no files is done by its final
+  test or "Mark complete". Done → the next module opens. All done → Completed.
+* A module with 2+ files ALSO ends with its module test (6 Dec 2026, user rule — 5 AI
+  questions per file, `training_assessments.draft_module_test`). Until RMG approves it
+  the module waits after the last file ("Waiting for the module test") and the next
+  module stays locked; the person who gave the training is told. A module finished
+  before its module test existed stays finished (`grandfathered`).
+* `reconcile` re-derives every status from those rules on each read and after each
+  action — so progress made under the earlier per-module rule (3 Dec) re-locks: a
+  module whose files were never finished opens again at its first file and the modules
+  after it lock (the user's report, 4 Dec 2026). Nothing is deleted.
+* Every submitted test tells the person who gave the training and the employee's
+  Report Manager (event `training.module_done`); the employee is told when training is
+  given (`training.assigned`). Notices never fail the action.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from models import Employee
+from models.training_library import (
+    TrainingAssessment, TrainingAssignment, TrainingAttempt, TrainingCourse, TrainingFileProgress, TrainingModule,
+    TrainingProgress,
+)
+from services import training_assessments as tests
+from services.training_library import assessments_by_module, files_out, is_approved, ordered_files
+
+log = logging.getLogger("karnex.training.learning")
+
+ASSIGNED_EVENT = "training.assigned"
+DONE_EVENT = "training.module_done"
+MAX_NOTE = 2000
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _iso(v):
+    return v.isoformat() if v else None
+
+
+def _num(v):
+    return float(v) if isinstance(v, Decimal) else v
+
+
+def _name(e: Employee | None) -> str:
+    if not e:
+        return ""
+    return " ".join(x for x in (e.first_name, e.last_name) if x) or f"Employee #{e.id}"
+
+
+# ------------------------------------------------------------------ pure
+def next_to_open(rows: list[dict], require_pass: bool) -> int | None:
+    """Rows in order [{id, status, passed}] → the id that should open now (or None)."""
+    for r in rows:
+        if r["status"] == "done":
+            if require_pass and r.get("passed") is False:
+                return None
+            continue
+        return r["id"] if r["status"] == "locked" else None
+    return None
+
+
+def counts_as_done(require_pass: bool, passed: bool) -> bool:
+    return passed or not require_pass
+
+
+def satisfied(status: str, passed, require_pass: bool) -> bool:
+    """A file / module counts as finished: done, and passed when a pass is required."""
+    return status == "done" and not (require_pass and passed is False)
+
+
+def file_statuses(rows: list[dict], *, unlocked: bool, require_pass: bool) -> list[str]:
+    """Files in order [{status, passed}] → their statuses under the one-by-one rule:
+    finished files stay done, the first unfinished one is open (when the module is
+    reached), every later unfinished one is locked."""
+    out, opened = [], False
+    for r in rows:
+        if satisfied(r["status"], r.get("passed"), require_pass):
+            out.append("done")
+        elif unlocked and not opened:
+            out.append("open")
+            opened = True
+        else:
+            out.append("locked")
+    return out
+
+
+def module_finished(*, files_done: bool, has_files: bool, final_test: bool, final_taken: bool,
+                    final_passed, manual_done: bool, require_pass: bool, final_required: bool = False,
+                    grandfathered: bool = False) -> bool:
+    if grandfathered:
+        return True
+    if final_test:
+        return files_done and final_taken and not (require_pass and not final_passed)
+    if final_required:
+        return False                                    # waits for RMG to approve the module test
+    if has_files:
+        return files_done
+    return manual_done
+
+
+def _utc(v):
+    if v is None:
+        return None
+    return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+
+
+def grandfathered(*, status: str, done_at, files_done: bool, attempts: int, final_approved_at) -> bool:
+    """A module marked done before its (required) module test existed stays done."""
+    if status != "done" or done_at is None or not files_done or attempts:
+        return False
+    return final_approved_at is None or _utc(final_approved_at) > _utc(done_at)
+
+
+def file_label(f: dict) -> str:
+    if f["status"] == "locked":
+        return "Locked"
+    if f["status"] == "open":
+        if f.get("attempts"):
+            return "Retake the test"
+        return "Watch / read, then take the test" if f.get("has_test") else "Open it, then mark as done"
+    if f.get("attempts"):
+        return f"Done · {f.get('last_score') or 0:.0f}%" + (" · passed" if f.get("passed") else "")
+    return "Done"
+
+
+def progress_label(p: dict) -> str:
+    if p["status"] == "locked":
+        return "Locked"
+    total = p.get("files_total") or 0
+    if p["status"] == "open":
+        if total and p.get("files_done", 0) < total:
+            return f"{p.get('files_done', 0)} of {total} files done"
+        if p.get("final_test"):
+            return "Retake the module test" if p.get("attempts") else "Module test to take"
+        if p.get("final_waiting"):
+            return "Waiting for the module test"
+        return "In progress" if p.get("opened_at") else "Ready to start"
+    if p.get("final_test") and p.get("attempts"):
+        return f"Done · {p.get('last_score') or 0:.0f}%" + (" · passed" if p.get("passed") else "")
+    return "Done"
+
+
+# ------------------------------------------------------------------ assign
+def assign(db: Session, user, emp: Employee, course: TrainingCourse, *, module_ids: list[int] | None = None,
+           due_date: date | None = None, module_due: dict | None = None, note: str | None = None,
+           require_pass: bool = False, assigned_as: str = "rmg") -> TrainingAssignment:
+    if not course.active:
+        raise HTTPException(status_code=400, detail="That course is switched off.")
+    mods = list(db.execute(select(TrainingModule)
+                           .where(TrainingModule.course_id == course.id, TrainingModule.active.is_(True))
+                           .order_by(TrainingModule.position, TrainingModule.id)).scalars())
+    if module_ids:
+        wanted = {int(i) for i in module_ids}
+        unknown = wanted - {m.id for m in mods}
+        if unknown:
+            raise HTTPException(status_code=400, detail="Some modules are not in this course.")
+        mods = [m for m in mods if m.id in wanted]
+    if not mods:
+        raise HTTPException(status_code=400, detail="This course has no modules yet.")
+    if due_date and due_date < date.today():
+        raise HTTPException(status_code=400, detail="The due date is in the past.")
+    note = (note or "").strip()[:MAX_NOTE] or None
+    a = db.execute(select(TrainingAssignment).where(
+        TrainingAssignment.employee_id == emp.id, TrainingAssignment.course_id == course.id,
+        TrainingAssignment.status == "Active")).scalar()
+    if a is None:
+        a = TrainingAssignment(employee_id=emp.id, course_id=course.id, title=course.title, due_date=due_date,
+                               note=note, require_pass=bool(require_pass),
+                               assigned_by=getattr(user, "id", None),
+                               assigned_by_name=getattr(user, "full_name", None) or getattr(user, "username", None),
+                               assigned_as=assigned_as)
+        db.add(a); db.flush()
+        have: set[int] = set()
+        last_pos = 0
+    else:
+        if due_date:
+            a.due_date = due_date
+        if note:
+            a.note = note
+        a.require_pass = bool(require_pass)
+        existing = list(db.execute(select(TrainingProgress).where(TrainingProgress.assignment_id == a.id)).scalars())
+        have = {p.module_id for p in existing}
+        last_pos = max((p.position for p in existing), default=0)
+    added = 0
+    for m in mods:
+        if m.id in have:
+            continue
+        last_pos += 1
+        due = (module_due or {}).get(m.id) or (module_due or {}).get(str(m.id))
+        db.add(TrainingProgress(assignment_id=a.id, module_id=m.id, position=last_pos,
+                                due_date=due or None, status="locked"))
+        added += 1
+    if not added and have:
+        raise HTTPException(status_code=409, detail=f"{_name(emp)} already has every module you picked.")
+    db.flush()
+    reconcile(db, a)
+    db.commit()
+    _tell_assigned(db, emp, a, added)
+    return a
+
+
+def _progress_rows(db: Session, assignment_id: int) -> list[TrainingProgress]:
+    return list(db.execute(select(TrainingProgress).where(TrainingProgress.assignment_id == assignment_id)
+                           .order_by(TrainingProgress.position, TrainingProgress.id)).scalars())
+
+
+def _file_rows(db: Session, progress_ids: list[int]) -> dict[int, dict[str, TrainingFileProgress]]:
+    out: dict[int, dict[str, TrainingFileProgress]] = {}
+    if not progress_ids:
+        return out
+    for r in db.execute(select(TrainingFileProgress).where(TrainingFileProgress.progress_id.in_(progress_ids))).scalars():
+        out.setdefault(r.progress_id, {})[r.file_key] = r
+    return out
+
+
+def reconcile(db: Session, a: TrainingAssignment, *, rows: list[TrainingProgress] | None = None,
+              mods: dict | None = None, asmts: dict | None = None, frows: dict | None = None) -> None:
+    """Re-derive every module and file status of one assignment from the rules (see the
+    module docstring). Creates missing file rows. Flushes, never commits."""
+    rows = rows if rows is not None else _progress_rows(db, a.id)
+    if not rows:
+        return
+    if mods is None:
+        mods = {m.id: m for m in db.execute(select(TrainingModule).where(
+            TrainingModule.id.in_({p.module_id for p in rows}))).scalars()}
+    if asmts is None:
+        asmts = assessments_by_module(db, mods.keys())
+    if frows is None:
+        frows = _file_rows(db, [p.id for p in rows])
+    rp = bool(a.require_pass)
+    unlocked = True
+    counted = finished = 0
+    for p in rows:
+        m = mods.get(p.module_id)
+        if m is None or not m.active:
+            continue                                    # a module gone from OneDrive never blocks
+        counted += 1
+        keys = [f["key"] for f in ordered_files(m.files)]
+        have = frows.setdefault(p.id, {})
+        for k in keys:
+            if k not in have:
+                r = TrainingFileProgress(progress_id=p.id, file_key=k, status="locked", attempts=0)
+                db.add(r)
+                have[k] = r
+        files = [have[k] for k in keys]
+        statuses = file_statuses([{"status": r.status, "passed": r.passed} for r in files],
+                                 unlocked=unlocked, require_pass=rp)
+        for r, st in zip(files, statuses):
+            if r.status != st:
+                r.status = st
+            if st == "done" and r.done_at is None:
+                r.done_at = _now()
+            if st != "done" and r.done_at is not None:
+                r.done_at = None
+        if not unlocked:
+            if not satisfied(p.status, p.passed, rp):
+                p.status = "locked"
+            else:
+                finished += 1
+            continue
+        final_a = (asmts.get(m.id) or {}).get(None)
+        final = is_approved(final_a)
+        files_done = all(s == "done" for s in statuses)
+        old = grandfathered(status=p.status, done_at=p.done_at, files_done=files_done and bool(keys),
+                            attempts=p.attempts or 0, final_approved_at=final_a.approved_at if final else None)
+        done = module_finished(files_done=files_done, has_files=bool(keys),
+                               final_test=final, final_taken=bool(p.attempts), final_passed=p.passed,
+                               manual_done=p.status == "done" and p.done_at is not None, require_pass=rp,
+                               final_required=tests.module_test_required(keys), grandfathered=old)
+        if done:
+            p.status = "done"
+            p.done_at = p.done_at or _now()
+            finished += 1
+        else:
+            p.status = "open"
+            p.done_at = None
+            unlocked = False
+    db.flush()
+    if counted and finished == counted:
+        if a.status == "Active":
+            a.status, a.completed_at = "Completed", a.completed_at or _now()
+    elif a.status == "Completed":
+        a.status, a.completed_at = "Active", None
+
+
+def cancel(db: Session, a: TrainingAssignment) -> None:
+    a.status = "Cancelled"
+    db.commit()
+
+
+def update(db: Session, a: TrainingAssignment, *, due_date=None, note=None, require_pass=None) -> None:
+    if due_date is not None:
+        a.due_date = due_date or None
+    if note is not None:
+        a.note = note.strip()[:MAX_NOTE] or None
+    if require_pass is not None:
+        a.require_pass = bool(require_pass)
+    reconcile(db, a)
+    db.commit()
+
+
+def _tell_assigned(db: Session, emp: Employee, a: TrainingAssignment, added: int) -> None:
+    try:
+        with db.begin_nested():
+            from services.notify import notify_employee
+            due = f" Due {a.due_date.strftime('%d %b %Y')}." if a.due_date else ""
+            notify_employee(db, emp, f"New training: {a.title}",
+                            f"{a.assigned_by_name or 'RMG'} gave you {added} module(s) of {a.title}.{due} "
+                            "Open My Workspace ▸ Training to start.",
+                            "/admin/?view=crm&p=my-workspace&tab=training", event=ASSIGNED_EVENT,
+                            dedupe_key=f"training_assigned:{a.id}:{added}")
+        db.commit()
+    except Exception:  # noqa: BLE001
+        log.info("training: assigned notice failed", exc_info=True)
+
+
+def _tell_done(db: Session, emp: Employee, a: TrainingAssignment, module: TrainingModule, result: dict,
+               what: str) -> None:
+    try:
+        ids: set[int] = set()
+        if a.assigned_by:
+            ids.add(int(a.assigned_by))
+        if emp.reporting_manager_id:
+            mgr = db.get(Employee, emp.reporting_manager_id)
+            if mgr and mgr.user_id:
+                ids.add(int(mgr.user_id))
+        if not ids:
+            return
+        from services.notify import notify_user
+        verdict = "passed" if result["passed"] else "did not pass"
+        with db.begin_nested():
+            for uid in ids:
+                notify_user(db, uid, f"{_name(emp)} finished {what}",
+                            f"{_name(emp)} scored {result['score']:.0f}% ({result['correct']}/{result['total']}) "
+                            f"on the {what} test ({module.title}, {a.title}) and {verdict}.",
+                            f"/admin/?view=crm&p=bench/{emp.id}&sec=training", event=DONE_EVENT,
+                            dedupe_key=f"training_done:{a.id}:{module.id}:{what}:{result['score']}:{uid}")
+        db.commit()
+    except Exception:  # noqa: BLE001
+        log.info("training: done notice failed", exc_info=True)
+
+
+def _tell_waiting(db: Session, emp: Employee, a: TrainingAssignment, module: TrainingModule) -> None:
+    """Every file done, the module test not approved yet → tell whoever gave the training
+    (else every RMG) and start the AI draft when it can be written."""
+    try:
+        if tests.ready_for_auto_draft(db, module):
+            tests.auto_draft_in_background(module.id)
+    except Exception:  # noqa: BLE001
+        log.info("training: auto-draft check failed", exc_info=True)
+    try:
+        from services.notify import notify_roles, notify_user
+        title = f"{_name(emp)} is waiting for the {module.title} module test"
+        body = (f"{_name(emp)} finished every file of {module.title} ({a.title}). The module test is not approved "
+                "yet, so the next module stays locked — open Bench & Deployed ▸ Courses, check the AI's questions "
+                "and approve the module test.")
+        link = "/admin/?view=crm&p=bench&tab=courses"
+        with db.begin_nested():
+            if a.assigned_by:
+                notify_user(db, int(a.assigned_by), title, body, link, event=DONE_EVENT,
+                            dedupe_key=f"training_wait:{a.id}:{module.id}")
+            else:
+                notify_roles(db, ["RMG"], title, body, link, event=DONE_EVENT,
+                             dedupe_prefix=f"training_wait:{a.id}:{module.id}")
+        db.commit()
+    except Exception:  # noqa: BLE001
+        log.info("training: waiting notice failed", exc_info=True)
+
+
+# ------------------------------------------------------------------ read
+def _bundle(db: Session, assignments: list[TrainingAssignment]):
+    ids = [a.id for a in assignments]
+    progress = list(db.execute(select(TrainingProgress).where(TrainingProgress.assignment_id.in_(ids))
+                               .order_by(TrainingProgress.position, TrainingProgress.id)).scalars()) if ids else []
+    mids = {p.module_id for p in progress}
+    mods = {m.id: m for m in db.execute(select(TrainingModule).where(TrainingModule.id.in_(mids))).scalars()} \
+        if mids else {}
+    asmts = assessments_by_module(db, mids)
+    frows = _file_rows(db, [p.id for p in progress])
+    return progress, mods, asmts, frows
+
+
+def _test_facts(t: TrainingAssessment | None) -> dict:
+    ok = is_approved(t)
+    return {"has_test": ok, "questions": len(t.questions) if ok else 0, "pass_mark": t.pass_mark if ok else None}
+
+
+def module_row(p: TrainingProgress, m: TrainingModule, tests_of: dict, files_of: dict, *, for_employee: bool,
+               today: date) -> dict:
+    reached = {k for k, r in files_of.items() if r.status != "locked"} if p.status != "locked" else set()
+    files = []
+    for f in files_out(m, signed=for_employee, only=reached):
+        r = files_of.get(f["key"])
+        row = {**f, **_test_facts(tests_of.get(f["key"])),
+               "status": r.status if r else "locked", "opened_at": _iso(r.opened_at) if r else None,
+               "done_at": _iso(r.done_at) if r else None, "attempts": r.attempts if r else 0,
+               "best_score": _num(r.best_score) if r else None, "last_score": _num(r.last_score) if r else None,
+               "passed": r.passed if r else None}
+        if not for_employee:
+            row.pop("url", None)
+            row.pop("preview_url", None)
+        row["label"] = file_label(row)
+        files.append(row)
+    final = _test_facts(tests_of.get(None))
+    required = tests.module_test_required(m.files)
+    any_test = final["has_test"] or any(f["has_test"] for f in files)
+    row = {
+        "id": p.id, "module_id": m.id, "position": p.position, "title": m.title,
+        "description": m.description, "minutes": m.minutes, "status": p.status,
+        "due_date": _iso(p.due_date), "overdue": bool(p.due_date and p.due_date < today and p.status != "done"),
+        "opened_at": _iso(p.opened_at), "done_at": _iso(p.done_at), "attempts": p.attempts,
+        "best_score": _num(p.best_score), "last_score": _num(p.last_score), "passed": p.passed,
+        # the module's own final test (after every file)
+        "final_test": final["has_test"], "questions": final["questions"], "pass_mark": final["pass_mark"],
+        "has_test": any_test, "tests": sum(1 for f in files if f["has_test"]) + (1 if final["has_test"] else 0),
+        "file_count": len(files), "files_total": len(files),
+        "files_done": sum(1 for f in files if f["status"] == "done"),
+        "module_active": bool(m.active), "files": files,
+    }
+    row["final_ready"] = row["files_done"] == row["files_total"]
+    row["final_required"] = required
+    row["final_waiting"] = bool(required and not final["has_test"] and row["final_ready"] and p.status != "done")
+    row["current_file"] = next((f["key"] for f in files if f["status"] == "open"), None)
+    row["label"] = progress_label(row)
+    return row
+
+
+def assignment_out(a: TrainingAssignment, progress: list[TrainingProgress], mods: dict, asmts: dict,
+                   frows: dict, *, for_employee: bool) -> dict:
+    today = date.today()
+    rows = []
+    for p in progress:
+        m = mods.get(p.module_id)
+        if not m:
+            continue
+        rows.append(module_row(p, m, asmts.get(m.id) or {}, frows.get(p.id) or {},
+                               for_employee=for_employee, today=today))
+    done = sum(1 for r in rows if r["status"] == "done")
+    scored = [f["last_score"] for r in rows for f in r["files"] if f["last_score"] is not None]
+    scored += [r["last_score"] for r in rows if r["last_score"] is not None and r["final_test"]]
+    return {
+        "id": a.id, "course_id": a.course_id, "title": a.title, "status": a.status,
+        "due_date": _iso(a.due_date), "overdue": bool(a.due_date and a.due_date < today and a.status == "Active"),
+        "note": a.note, "require_pass": bool(a.require_pass), "assigned_by_name": a.assigned_by_name,
+        "assigned_as": a.assigned_as, "created_at": _iso(a.created_at), "completed_at": _iso(a.completed_at),
+        "modules": rows, "done": done, "total": len(rows),
+        "files_done": sum(r["files_done"] for r in rows), "files_total": sum(r["files_total"] for r in rows),
+        "percent": _percent(rows),
+        "average_score": round(sum(scored) / len(scored), 1) if scored else None,
+        "current": next((r for r in rows if r["status"] == "open"), None),
+    }
+
+
+def _percent(rows: list[dict]) -> int:
+    """Progress counted by steps: every file, plus each module's final test."""
+    def steps(r):
+        return r["files_total"] + (1 if r["final_test"] or r.get("final_required") else 0) or 1
+    total = sum(steps(r) for r in rows)
+    done = 0
+    for r in rows:
+        if r["status"] == "done":
+            done += steps(r)
+        else:
+            done += r["files_done"]
+    return round(100 * done / total) if total else 0
+
+
+def for_employee(db: Session, employee_id: int, *, employee_view: bool, include_cancelled: bool = False) -> list[dict]:
+    q = select(TrainingAssignment).where(TrainingAssignment.employee_id == employee_id)
+    if not include_cancelled:
+        q = q.where(TrainingAssignment.status != "Cancelled")
+    assignments = list(db.execute(q.order_by(TrainingAssignment.status, TrainingAssignment.created_at.desc())).scalars())
+    progress, mods, asmts, frows = _bundle(db, assignments)
+    by: dict[int, list] = {}
+    for p in progress:
+        by.setdefault(p.assignment_id, []).append(p)
+    for a in assignments:
+        if a.status != "Cancelled":
+            reconcile(db, a, rows=by.get(a.id, []), mods=mods, asmts=asmts, frows=frows)
+    db.commit()
+    out = [assignment_out(a, by.get(a.id, []), mods, asmts, frows, for_employee=employee_view) for a in assignments]
+    out.sort(key=lambda r: (r["status"] != "Active", r["due_date"] or "9999"))
+    return out
+
+
+def summary(rows: list[dict]) -> dict:
+    active = [r for r in rows if r["status"] == "Active"]
+    return {"active": len(active), "completed": sum(1 for r in rows if r["status"] == "Completed"),
+            "modules_done": sum(r["done"] for r in rows), "modules_total": sum(r["total"] for r in rows),
+            "overdue": sum(1 for r in active for m in r["modules"] if m["overdue"])}
+
+
+def catalogue(db: Session) -> list[dict]:
+    """Courses with their modules — what the assign dialog offers."""
+    from services.training_library import library
+    out = []
+    for c in library(db):
+        out.append({"id": c["id"], "title": c["title"], "description": c["description"], "source": c["source"],
+                    "modules": [{"id": m["id"], "position": m["position"], "title": m["title"],
+                                 "has_test": m["tests_approved"] > 0, "tests": m["tests_approved"],
+                                 "file_count": m["file_count"]} for m in c["modules"]]})
+    return [c for c in out if c["modules"]]
+
+
+# ------------------------------------------------------------------ the employee's side
+def _own(db: Session, emp: Employee, progress_id: int) -> tuple[TrainingProgress, TrainingAssignment, TrainingModule]:
+    p = db.get(TrainingProgress, progress_id)
+    a = db.get(TrainingAssignment, p.assignment_id) if p else None
+    if not p or not a or a.employee_id != emp.id or a.status == "Cancelled":
+        raise HTTPException(status_code=404, detail="Training module not found")
+    m = db.get(TrainingModule, p.module_id)
+    if not m:
+        raise HTTPException(status_code=404, detail="Training module not found")
+    reconcile(db, a)
+    return p, a, m
+
+
+def _unlocked(p: TrainingProgress) -> None:
+    if p.status == "locked":
+        raise HTTPException(status_code=409, detail="Finish the module before this one first.")
+
+
+def _file_row(db: Session, p: TrainingProgress, key: str) -> TrainingFileProgress:
+    r = db.execute(select(TrainingFileProgress).where(TrainingFileProgress.progress_id == p.id,
+                                                      TrainingFileProgress.file_key == key)).scalar()
+    if r is None:
+        raise HTTPException(status_code=404, detail="File not found in this module")
+    if r.status == "locked":
+        raise HTTPException(status_code=409, detail="Finish the file before this one first — take its test, "
+                                                    "then this one opens.")
+    return r
+
+
+def _row_out(db: Session, p: TrainingProgress, m: TrainingModule) -> dict:
+    out = module_row(p, m, assessments_by_module(db, [m.id]).get(m.id) or {},
+                     _file_rows(db, [p.id]).get(p.id) or {}, for_employee=True, today=date.today())
+    out["key_points"] = None
+    return out
+
+
+def open_module(db: Session, emp: Employee, progress_id: int) -> dict:
+    p, a, m = _own(db, emp, progress_id)
+    _unlocked(p)
+    if p.opened_at is None:
+        p.opened_at = _now()
+    db.commit()
+    return _row_out(db, p, m)
+
+
+def open_file(db: Session, emp: Employee, progress_id: int, key: str) -> dict:
+    p, a, m = _own(db, emp, progress_id)
+    _unlocked(p)
+    r = _file_row(db, p, key)
+    r.opened_at = r.opened_at or _now()
+    p.opened_at = p.opened_at or _now()
+    db.commit()
+    return {"opened": True}
+
+
+def complete_file(db: Session, emp: Employee, progress_id: int, key: str) -> dict:
+    """"Mark as done" — only for a file with no approved test."""
+    p, a, m = _own(db, emp, progress_id)
+    _unlocked(p)
+    r = _file_row(db, p, key)
+    if is_approved(tests.get_for(db, m.id, key)):
+        raise HTTPException(status_code=409, detail="This file has a test — take the test to finish it.")
+    r.status, r.done_at = "done", r.done_at or _now()
+    r.opened_at = r.opened_at or _now()
+    db.flush()
+    reconcile(db, a)
+    db.commit()
+    out = _after(db, a, p)
+    if out["module_test_waiting"]:
+        _tell_waiting(db, emp, a, m)
+    return out
+
+
+def complete_module(db: Session, emp: Employee, progress_id: int) -> dict:
+    p, a, m = _own(db, emp, progress_id)
+    _unlocked(p)
+    if m.files:
+        raise HTTPException(status_code=409, detail="Finish each file of this module — they open one by one.")
+    if is_approved(tests.get_for(db, m.id)):
+        raise HTTPException(status_code=409, detail="This module has a test — take the test to finish it.")
+    p.status, p.done_at = "done", p.done_at or _now()
+    p.opened_at = p.opened_at or _now()
+    db.flush()
+    reconcile(db, a)
+    db.commit()
+    return {"done": True}
+
+
+def start_test(db: Session, emp: Employee, progress_id: int, file_key: str | None = None) -> dict:
+    p, a, m = _own(db, emp, progress_id)
+    _unlocked(p)
+    title = m.title
+    if file_key:
+        r = _file_row(db, p, file_key)
+        r.opened_at = r.opened_at or _now()
+        title = next((f["name"] for f in (m.files or []) if f.get("key") == file_key), m.title)
+    else:
+        frows = _file_rows(db, [p.id]).get(p.id) or {}
+        keys = [f["key"] for f in ordered_files(m.files)]
+        if any(not satisfied((frows.get(k).status if frows.get(k) else "locked"),
+                             frows.get(k).passed if frows.get(k) else None, a.require_pass) for k in keys):
+            raise HTTPException(status_code=409, detail="Finish every file of the module first — the module "
+                                                        "test comes after them.")
+    t = tests.get_for(db, m.id, file_key)
+    if not is_approved(t):
+        if not file_key and tests.module_test_required(m.files):
+            raise HTTPException(status_code=409, detail="The module test is being prepared — RMG approves it "
+                                                        "soon and you will be told. The next module opens after it.")
+        raise HTTPException(status_code=409, detail="There is no test here yet — mark it as done instead.")
+    at = TrainingAttempt(progress_id=p.id, assessment_id=t.id, file_key=file_key or None, questions=list(t.questions))
+    p.opened_at = p.opened_at or _now()
+    db.add(at); db.commit()
+    return {"attempt_id": at.id, "module": m.title, "title": title, "file_key": file_key or None,
+            "pass_mark": t.pass_mark, "questions": tests.public_questions(at.questions)}
+
+
+def _record(target, result: dict, require_pass: bool) -> None:
+    target.attempts = (target.attempts or 0) + 1
+    target.last_score = result["score"]
+    target.best_score = max(float(target.best_score or 0), result["score"])
+    target.passed = bool(target.passed) or result["passed"]
+    if counts_as_done(require_pass, result["passed"]):
+        target.status, target.done_at = "done", target.done_at or _now()
+
+
+def _after(db: Session, a: TrainingAssignment, p: TrainingProgress) -> dict:
+    """What opens next: the next file of this module, else the next module."""
+    db.refresh(p)
+    m = db.get(TrainingModule, p.module_id)
+    frows = _file_rows(db, [p.id]).get(p.id) or {}
+    nxt_file = next((f for f in ordered_files(m.files) if frows.get(f["key"]) and frows[f["key"]].status == "open"),
+                    None)
+    final_ok = is_approved(tests.get_for(db, m.id))
+    final_next = p.status == "open" and not nxt_file and final_ok
+    final_waiting = p.status == "open" and not nxt_file and not final_ok and tests.module_test_required(m.files)
+    nxt_mod = None
+    if p.status == "done":
+        nxt = next((r for r in _progress_rows(db, a.id) if r.status == "open"), None)
+        nxt_mod = db.get(TrainingModule, nxt.module_id) if nxt else None
+    return {"next_file": nxt_file["name"] if nxt_file else None, "module_test_next": final_next,
+            "module_test_waiting": final_waiting,
+            "module_done": p.status == "done", "next_module": nxt_mod.title if nxt_mod else None,
+            "course_done": a.status == "Completed"}
+
+
+def submit_test(db: Session, emp: Employee, attempt_id: int, answers: dict) -> dict:
+    at = db.get(TrainingAttempt, attempt_id)
+    if not at:
+        raise HTTPException(status_code=404, detail="Test not found")
+    p, a, m = _own(db, emp, at.progress_id)
+    if at.submitted_at is not None:
+        raise HTTPException(status_code=409, detail="This test was already submitted — start it again to retake.")
+    t = db.get(TrainingAssessment, at.assessment_id) if at.assessment_id else None
+    pass_mark = t.pass_mark if t else tests.DEFAULT_PASS_MARK
+    result = tests.score(at.questions, answers or {}, pass_mark)
+    at.answers = {str(k): v for k, v in (answers or {}).items()}
+    at.correct, at.total, at.score, at.passed = result["correct"], result["total"], result["score"], result["passed"]
+    at.submitted_at = _now()
+    if at.file_key:
+        r = db.execute(select(TrainingFileProgress).where(TrainingFileProgress.progress_id == p.id,
+                                                          TrainingFileProgress.file_key == at.file_key)).scalar()
+        if r is None:
+            r = TrainingFileProgress(progress_id=p.id, file_key=at.file_key, status="open", attempts=0)
+            db.add(r)
+        _record(r, result, a.require_pass)
+        what = next((f["name"] for f in (m.files or []) if f.get("key") == at.file_key), m.title)
+    else:
+        p.attempts = (p.attempts or 0) + 1
+        p.last_score = result["score"]
+        p.best_score = max(float(p.best_score or 0), result["score"])
+        p.passed = bool(p.passed) or result["passed"]
+        what = f"{m.title} module"
+    db.flush()
+    reconcile(db, a)
+    db.commit()
+    _tell_done(db, emp, a, m, result, what)
+    nxt = _after(db, a, p)
+    if nxt["module_test_waiting"]:
+        _tell_waiting(db, emp, a, m)
+    return {**result, "pass_mark": pass_mark, **nxt}
+
+
+def attempts_for(db: Session, progress_ids: list[int]) -> dict[int, list[dict]]:
+    if not progress_ids:
+        return {}
+    out: dict[int, list[dict]] = {}
+    for at in db.execute(select(TrainingAttempt).where(TrainingAttempt.progress_id.in_(progress_ids),
+                                                       TrainingAttempt.submitted_at.isnot(None))
+                         .order_by(TrainingAttempt.submitted_at.desc())).scalars():
+        out.setdefault(at.progress_id, []).append({
+            "id": at.id, "score": _num(at.score), "correct": at.correct, "total": at.total, "file_key": at.file_key,
+            "passed": at.passed, "submitted_at": _iso(at.submitted_at)})
+    return out
+
+
+# ------------------------------------------------------------------ test results (6 Dec 2026)
+def results_summary(tests_out: list[dict]) -> dict:
+    """PURE. Totals over the tests listed (every attempt counts once)."""
+    scores = [t["score"] for t in tests_out if t.get("score") is not None]
+    return {
+        "tests": len(tests_out),
+        "passed": sum(1 for t in tests_out if t.get("passed")),
+        "not_passed": sum(1 for t in tests_out if t.get("passed") is False),
+        "average": round(sum(scores) / len(scores), 1) if scores else None,
+        "best": max(scores) if scores else None,
+        "questions": sum(t.get("total") or 0 for t in tests_out),
+        "correct": sum(t.get("correct") or 0 for t in tests_out),
+    }
+
+
+def test_results(db: Session, employee_id: int) -> dict:
+    """Every test the employee has submitted, newest first, with each question, the option they
+    picked, the right option, why, and the score. For RMG / GM / Admin / CEO (Bench) and the
+    Reporting Manager (My Team). The questions are the ones AS ASKED (stored on the attempt), so a
+    later edit of the test never changes what is shown."""
+    q = (select(TrainingAttempt, TrainingProgress, TrainingAssignment, TrainingModule)
+         .join(TrainingProgress, TrainingProgress.id == TrainingAttempt.progress_id)
+         .join(TrainingAssignment, TrainingAssignment.id == TrainingProgress.assignment_id)
+         .join(TrainingModule, TrainingModule.id == TrainingProgress.module_id)
+         .where(TrainingAssignment.employee_id == employee_id, TrainingAttempt.submitted_at.isnot(None))
+         .order_by(TrainingAttempt.submitted_at.desc(), TrainingAttempt.id.desc()))
+    rows = db.execute(q).all()
+    marks: dict[int, int] = {}
+    ids = {at.assessment_id for at, *_ in rows if at.assessment_id}
+    if ids:
+        for t in db.execute(select(TrainingAssessment).where(TrainingAssessment.id.in_(ids))).scalars():
+            marks[t.id] = t.pass_mark
+    # attempt number per (progress, file key), counted oldest first
+    order: dict[tuple, list[int]] = {}
+    for at, *_ in sorted(rows, key=lambda r: (r[0].submitted_at, r[0].id)):
+        order.setdefault((at.progress_id, at.file_key or ""), []).append(at.id)
+    out = []
+    for at, p, a, m in rows:
+        pass_mark = marks.get(at.assessment_id, tests.DEFAULT_PASS_MARK)
+        scored = tests.score(at.questions or [], at.answers or {}, pass_mark)
+        srcs = {str(x.get("id")): x.get("src") for x in (at.questions or []) if isinstance(x, dict)}
+        for r in scored["rows"]:
+            r["src"] = srcs.get(str(r["id"]))
+        f = next((x for x in (m.files or []) if x.get("key") == at.file_key), None) if at.file_key else None
+        tries = order.get((at.progress_id, at.file_key or ""), [])
+        out.append({
+            "id": at.id, "assignment_id": a.id, "course": a.title, "module": m.title, "module_position": p.position,
+            "kind": "file" if at.file_key else "module",
+            "test_name": (f or {}).get("name") or at.file_key if at.file_key else "Module test — all files",
+            "file_key": at.file_key, "submitted_at": _iso(at.submitted_at), "started_at": _iso(at.started_at),
+            "attempt": (tries.index(at.id) + 1) if at.id in tries else 1, "attempts": len(tries),
+            "correct": at.correct if at.correct is not None else scored["correct"],
+            "total": at.total if at.total is not None else scored["total"],
+            "score": _num(at.score) if at.score is not None else scored["score"],
+            "passed": at.passed if at.passed is not None else scored["passed"], "pass_mark": pass_mark,
+            "questions": scored["rows"],
+        })
+    return {"tests": out, "summary": results_summary(out)}

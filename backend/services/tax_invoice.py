@@ -371,6 +371,12 @@ class Invoice(BaseModel):
     #: ``{sub_total, cgst, sgst, igst, total_gst, round_off, grand_total}`` —
     #: printed as they are, never recomputed. None = computed from the lines.
     fixed_totals: dict | None = None
+    #: 0173 (4 Dec 2026) — "INR" | "USD": every amount prints in this currency.
+    currency: str = "INR"
+    #: 0173 — GST 0 % (export under LUT): no tax, plus `lut_line` printed.
+    zero_rated: bool = False
+    lut_line: str = ""
+    lut_number: str = ""
 
     @property
     def is_proforma(self) -> bool:
@@ -409,6 +415,9 @@ def service_columns(inv: "Invoice") -> list[tuple[str, str]]:
                        "per_day": cols["per_day"], "amount": cols["amount"]})
     else:
         labels.update({"hours": inv.qty_label, "rate": inv.rate_label, "amount": "Amount (INR)"})
+    code = (getattr(inv, "currency", None) or "INR").upper()
+    if code != "INR":
+        labels = {k: str(v).replace("INR", code).replace("Rs.", code).replace("₹", code) for k, v in labels.items()}
     return [(key, labels[key]) for key in SERVICE_COLUMN_ORDER
             if key in labels and fmt.get(key, True)]
 
@@ -419,7 +428,7 @@ def service_cell(it: "LineItem", key: str, index: int) -> str:
         return f"{v:,.2f}".rstrip("0").rstrip(".") if v != int(v) else f"{int(v):,}"
 
     def _rs(v: float) -> str:
-        return format_inr(v).replace("INR ", "")
+        return format_inr(v).split(" ", 1)[-1]
 
     if key == "sno":
         return str(index)
@@ -549,8 +558,43 @@ def is_intra_state(buyer: Buyer | dict) -> bool:
     return buyer_state_code(buyer) == SELLER_STATE_CODE
 
 
+import contextvars as _cv
+from contextlib import contextmanager as _contextmanager
+
+#: 0173 — the currency the invoice being rendered is in. Every renderer wraps
+#: its work in `currency_context(inv)`, so `format_inr` prints "USD 40,000.00"
+#: for a dollar invoice without each call site knowing about it.
+_CURRENCY: "_cv.ContextVar[str]" = _cv.ContextVar("invoice_currency", default="INR")
+
+
+@_contextmanager
+def currency_context(inv_or_code):
+    code = inv_or_code if isinstance(inv_or_code, str) else (getattr(inv_or_code, "currency", None) or "INR")
+    token = _CURRENCY.set((code or "INR").upper())
+    try:
+        yield
+    finally:
+        _CURRENCY.reset(token)
+
+
+def current_currency() -> str:
+    return _CURRENCY.get()
+
+
+def gst_labels(inv) -> tuple[str, str, str]:
+    """(CGST, SGST, IGST) row labels — 0 % on a zero-rated invoice."""
+    if getattr(inv, "zero_rated", False):
+        return ("CGST @ 0%", "SGST @ 0%", "IGST @ 0%")
+    return ("CGST @ 9%", "SGST @ 9%", "IGST @ 18%")
+
+
 def format_inr(value: float) -> str:
-    """Display currency: 'INR ' + en-IN 2dp (ASCII — ₹ tofu in PDF fonts)."""
+    """Display currency: 'INR ' + en-IN 2dp (ASCII — ₹ tofu in PDF fonts).
+    A dollar invoice (0173) prints 'USD ' + western grouping."""
+    code = _CURRENCY.get()
+    if code != "INR":
+        v = float(value)
+        return f"{code} {'-' if v < 0 else ''}{abs(v):,.2f}"
     # Force en-IN grouping for values that Python's default may miss for < 100000
     # Use locale-style manual grouping for Indian system.
     sign = "-" if value < 0 else ""
@@ -603,8 +647,13 @@ def _three_digits(n: int) -> str:
     return " ".join(parts)
 
 
-def amount_in_words(amount: Any) -> str:
-    """Round to whole rupees; ignore paise. 'Rupees … Only'."""
+def amount_in_words(amount: Any, code: str | None = None) -> str:
+    """Round to whole rupees; ignore paise. 'Rupees … Only'. A dollar invoice
+    (0173) reads 'US Dollars … and Cents … Only'."""
+    code = (code or _CURRENCY.get() or "INR").upper()
+    if code != "INR":
+        from services.currency import amount_in_words as _foreign_words
+        return _foreign_words(amount, code)
     try:
         val = float(amount)
     except (TypeError, ValueError):
@@ -660,7 +709,7 @@ def round_to_rupee(amount) -> tuple:
     return exact, exact.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
 
-def fixed_totals_of(fixed: dict, intra_default: bool) -> Totals:
+def fixed_totals_of(fixed: dict, intra_default: bool, code: str | None = None) -> Totals:
     """Totals exactly as Admin / CEO typed them (`invoices.amount_override`). PURE."""
     cgst, sgst, igst = num(fixed.get("cgst")), num(fixed.get("sgst")), num(fixed.get("igst"))
     total_gst = num(fixed.get("total_gst")) if fixed.get("total_gst") is not None else cgst + sgst + igst
@@ -671,8 +720,8 @@ def fixed_totals_of(fixed: dict, intra_default: bool) -> Totals:
         subtotal=num(fixed.get("sub_total")),
         intra=(cgst + sgst) > 0 if (cgst + sgst + igst) > 0 else intra_default,
         cgst=cgst, sgst=sgst, igst=igst, total_gst=total_gst, total=total,
-        amount_in_words=amount_in_words(total),
-        tax_in_words=amount_in_words(total_gst),
+        amount_in_words=amount_in_words(total, code),
+        tax_in_words=amount_in_words(total_gst, code),
     )
 
 
@@ -682,19 +731,23 @@ def compute_totals(inv: Invoice | dict) -> Totals:
         buyer = inv.get("buyer") or {}
         rounded = bool(inv.get("round_off"))
         fixed = inv.get("fixed_totals")
+        code = inv.get("currency") or "INR"
+        zero = bool(inv.get("zero_rated"))
     else:
         items = inv.items
         buyer = inv.buyer
         rounded = bool(getattr(inv, "round_off", False))
         fixed = getattr(inv, "fixed_totals", None)
+        code = getattr(inv, "currency", None) or "INR"
+        zero = bool(getattr(inv, "zero_rated", False))
     if fixed:
-        return fixed_totals_of(fixed, is_intra_state(buyer))
+        return fixed_totals_of(fixed, is_intra_state(buyer), code)
 
     subtotal = sum(line_amount(it) for it in items)
     intra = is_intra_state(buyer)
-    cgst = subtotal * 0.09 if intra else 0.0
-    sgst = subtotal * 0.09 if intra else 0.0
-    igst = 0.0 if intra else subtotal * 0.18
+    cgst = subtotal * 0.09 if intra and not zero else 0.0
+    sgst = subtotal * 0.09 if intra and not zero else 0.0
+    igst = 0.0 if intra or zero else subtotal * 0.18
     total_gst = cgst + sgst + igst
     total = subtotal + total_gst
     round_off = None
@@ -710,8 +763,8 @@ def compute_totals(inv: Invoice | dict) -> Totals:
         igst=igst,
         total_gst=total_gst,
         total=total,
-        amount_in_words=amount_in_words(total),
-        tax_in_words=amount_in_words(total_gst),
+        amount_in_words=amount_in_words(total, code),
+        tax_in_words=amount_in_words(total_gst, code),
     )
 
 
@@ -1349,6 +1402,10 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
         invoice_format=normalize_invoice_format(getattr(invoice, "invoice_format", None)),
         round_off=getattr(invoice, "round_off", None) is not None,
         fixed_totals=getattr(invoice, "amount_override", None) or None,
+        currency=(getattr(invoice, "currency", None) or "INR"),
+        zero_rated=bool(getattr(invoice, "zero_rated", False)),
+        lut_line=_lut_line_for(invoice),
+        lut_number=_lut_number_for(invoice),
         einvoice=einv,
         seller=seller,
         bank=bank_from_settings(db, customer_id),
@@ -1372,6 +1429,46 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
     )
 
 
+def _lut_number_for(invoice) -> str:
+    if not getattr(invoice, "zero_rated", False):
+        return ""
+    try:
+        from services.currency import lut_details
+        return lut_details().get("number") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+#: Printed under TAX INVOICE / PROFORMA INVOICE on a zero-rated invoice.
+
+_CURRENCY_NAMES = {"USD": "US Dollar (USD)", "INR": "Indian Rupee (INR)"}
+
+
+def export_rows(inv) -> list[tuple[str, str]]:
+    """PURE — what a zero-rated (GST 0 %, export under LUT) invoice prints in
+    place of the GST summary (5 Dec 2026). Reported: a VinFast Proforma printed
+    CGST / SGST / IGST (0%) and "Total GST USD 0.00" twice for a customer GST
+    does not apply to. Mirror of F-V2 ``GSTSummary.exportRows``."""
+    code = str(getattr(inv, "currency", None) or "INR").upper()
+    rows = [("Tax treatment", "Zero-rated — no GST charged"),
+            ("Place of supply", "Outside India")]
+    number = (getattr(inv, "lut_number", "") or "").strip()
+    if number:
+        rows.append(("LUT No.", number))
+    rows.append(("Billing currency", _CURRENCY_NAMES.get(code, code)))
+    return rows
+
+
+def _lut_line_for(invoice) -> str:
+    if not getattr(invoice, "zero_rated", False):
+        return ""
+    try:
+        from services.currency import lut_line
+        return lut_line()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 # ---------------------------------------------------------------------------
 # PDF / HTML rendering
 # ---------------------------------------------------------------------------
@@ -1391,7 +1488,95 @@ def _esc(s: Any) -> str:
     )
 
 
+def _blank(v) -> bool:
+    return str(v or "").strip() in ("", "—", "-")
+
+
+def buyer_tax_lines(buyer) -> list[str]:
+    """PURE — the PAN / GSTIN and State lines a buyer prints (5 Dec 2026). A customer
+    outside India has none, so a blank line is left out instead of "GSTIN: —"."""
+    out = []
+    ids = [f"PAN: {buyer.pan}" if not _blank(getattr(buyer, "pan", None)) else "",
+           f"GSTIN: {buyer.gstn}" if not _blank(getattr(buyer, "gstn", None)) else ""]
+    ids = "   ".join(x for x in ids if x)
+    if ids:
+        out.append(ids)
+    name, code = getattr(buyer, "state_name", None), getattr(buyer, "state_code", None)
+    if not _blank(name):
+        out.append(f"State: {name}" + (f" ({code})" if not _blank(code) else ""))
+    elif not _blank(code):
+        out.append(f"State Code: {code}")
+    return out
+
+
+def _totals_html(inv, t, _gl, round_off_row: str) -> str:
+    """The GST summary + totals boxes and the amount in words (HTML). A
+    zero-rated invoice prints an "Export of services" box instead of the GST
+    rows, no tax lines and no "Tax Amount (in Words)"."""
+    if getattr(inv, "zero_rated", False):
+        rows = "".join(f'<tr><td class="lab">{_esc(k)}</td><td class="val">{_esc(v)}</td></tr>'
+                       for k, v in export_rows(inv))
+        note = (f'<div style="margin-top:4px;font-weight:700;color:#173b7a">{_esc(inv.lut_line)}</div>'
+                if inv.lut_line else "")
+        return f"""<div class="gst-row">
+    <div class="gst-box">
+      <div style="font-weight:700;color:#173b7a;margin-bottom:3px">EXPORT OF SERVICES</div>
+      <table>{rows}</table>
+      {note}
+    </div>
+    <div class="gst-box">
+      <table>
+        <tr><td class="lab">Sub Total</td><td class="val">{_esc(format_inr(t.subtotal))}</td></tr>
+        <tr><td class="lab">GST</td><td class="val">Not applicable (LUT)</td></tr>
+        {round_off_row}
+        <tr class="grand"><td class="lab">TOTAL AMOUNT PAYABLE</td><td class="val">{_esc(format_inr(t.total))}</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="words">
+    <div><strong>Amount Chargeable (in Words):</strong> {_esc(t.amount_in_words)}</div>
+  </div>"""
+    return f"""<div class="gst-row">
+    <div class="gst-box">
+      <table>
+        <tr><td class="lab">{_gl[0]}</td><td class="val">{_esc(format_inr(t.cgst))}</td></tr>
+        <tr><td class="lab">{_gl[1]}</td><td class="val">{_esc(format_inr(t.sgst))}</td></tr>
+        <tr><td class="lab">{_gl[2]}</td><td class="val">{_esc(format_inr(t.igst))}</td></tr>
+        <tr><td class="lab">Total GST</td><td class="val">{_esc(format_inr(t.total_gst))}</td></tr>
+      </table>
+    </div>
+    <div class="gst-box">
+      <table>
+        <tr><td class="lab">Sub Total</td><td class="val">{_esc(format_inr(t.subtotal))}</td></tr>
+        <tr><td class="lab">{_gl[0]}</td><td class="val">{_esc(format_inr(t.cgst))}</td></tr>
+        <tr><td class="lab">{_gl[1]}</td><td class="val">{_esc(format_inr(t.sgst))}</td></tr>
+        <tr><td class="lab">{_gl[2]}</td><td class="val">{_esc(format_inr(t.igst))}</td></tr>
+        <tr><td class="lab">Total GST Tax</td><td class="val">{_esc(format_inr(t.total_gst))}</td></tr>
+        {round_off_row}
+        <tr class="grand"><td class="lab">GRAND TOTAL</td><td class="val">{_esc(format_inr(t.total))}</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="words">
+    <div><strong>Amount Chargeable (in Words):</strong> {_esc(t.amount_in_words)}</div>
+    <div style="margin-top:3px"><strong>Tax Amount (in Words):</strong> {_esc(t.tax_in_words)}</div>
+  </div>"""
+
+
+
+def _buyer_tax_html(buyer) -> str:
+    return "".join(f"{_esc(t)}<br/>" for t in buyer_tax_lines(buyer))
+
+
 def render_invoice_html(inv: Invoice, totals: Totals | None = None) -> str:
+    with currency_context(inv):
+        return _render_invoice_html(inv, totals)
+
+
+def _render_invoice_html(inv: Invoice, totals: Totals | None = None) -> str:
+    _gl = gst_labels(inv)
     t = totals or compute_totals(inv)
     round_off_row = (f'<tr><td class="lab">Round Off</td><td class="val">{_esc(format_round_off(t.round_off))}</td></tr>'
                      if t.round_off is not None else "")
@@ -1653,10 +1838,7 @@ table.services th {{ font-size: {"7pt" if ncols > 6 else "8pt"}; line-height: 1.
       <div class="card-b">
         <strong>{_esc(inv.buyer.name)}</strong><br/>
         {buyer_addr_html or "—"}<br/>
-        <span class="muted">PAN:</span> {_esc(inv.buyer.pan or "—")} &nbsp;
-        <span class="muted">GSTIN:</span> {_esc(inv.buyer.gstn or "—")}<br/>
-        <span class="muted">State Code:</span> {_esc(inv.buyer.state_code or "—")} &nbsp;
-        <span class="muted">State Name:</span> {_esc(inv.buyer.state_name or "—")}<br/>
+        {_buyer_tax_html(inv.buyer)}
         <span class="muted">Shipping:</span> {_esc(inv.buyer.shipping or "—")}<br/>
         {_esc(inv.buyer.shipping_address or "")}
       </div>
@@ -1682,32 +1864,7 @@ table.services th {{ font-size: {"7pt" if ncols > 6 else "8pt"}; line-height: 1.
     </tbody>
   </table>
 
-  <div class="gst-row">
-    <div class="gst-box">
-      <table>
-        <tr><td class="lab">CGST @ 9%</td><td class="val">{_esc(format_inr(t.cgst))}</td></tr>
-        <tr><td class="lab">SGST @ 9%</td><td class="val">{_esc(format_inr(t.sgst))}</td></tr>
-        <tr><td class="lab">IGST @ 18%</td><td class="val">{_esc(format_inr(t.igst))}</td></tr>
-        <tr><td class="lab">Total GST</td><td class="val">{_esc(format_inr(t.total_gst))}</td></tr>
-      </table>
-    </div>
-    <div class="gst-box">
-      <table>
-        <tr><td class="lab">Sub Total</td><td class="val">{_esc(format_inr(t.subtotal))}</td></tr>
-        <tr><td class="lab">CGST @ 9%</td><td class="val">{_esc(format_inr(t.cgst))}</td></tr>
-        <tr><td class="lab">SGST @ 9%</td><td class="val">{_esc(format_inr(t.sgst))}</td></tr>
-        <tr><td class="lab">IGST @ 18%</td><td class="val">{_esc(format_inr(t.igst))}</td></tr>
-        <tr><td class="lab">Total GST Tax</td><td class="val">{_esc(format_inr(t.total_gst))}</td></tr>
-        {round_off_row}
-        <tr class="grand"><td class="lab">GRAND TOTAL</td><td class="val">{_esc(format_inr(t.total))}</td></tr>
-      </table>
-    </div>
-  </div>
-
-  <div class="words">
-    <div><strong>Amount Chargeable (in Words):</strong> {_esc(t.amount_in_words)}</div>
-    <div style="margin-top:3px"><strong>Tax Amount (in Words):</strong> {_esc(t.tax_in_words)}</div>
-  </div>
+  {_totals_html(inv, t, _gl, round_off_row)}
 
   <div class="footer2">
     <div>
@@ -1797,6 +1954,12 @@ def _pdf_via_weasyprint(html: str) -> bytes:
 
 
 def _pdf_via_reportlab(inv: Invoice, totals: Totals) -> bytes:
+    with currency_context(inv):
+        return _pdf_via_reportlab_inner(inv, totals)
+
+
+def _pdf_via_reportlab_inner(inv: Invoice, totals: Totals) -> bytes:
+    _gl = gst_labels(inv)
     """A4 PDF fallback when WeasyPrint/GTK is unavailable (Windows)."""
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
@@ -1906,10 +2069,8 @@ def _pdf_via_reportlab(inv: Invoice, totals: Totals) -> bytes:
         story.append(Spacer(1, 4))
 
     buyer_p = Paragraph(
-        f"<b>{_esc(inv.buyer.name)}</b><br/>{_esc(inv.buyer.address)}<br/>"
-        f"PAN: {_esc(inv.buyer.pan or '—')} &nbsp; GSTIN: {_esc(inv.buyer.gstn or '—')}<br/>"
-        f"State Code: {_esc(inv.buyer.state_code or '—')} &nbsp; "
-        f"State Name: {_esc(inv.buyer.state_name or '—')}",
+        f"<b>{_esc(inv.buyer.name)}</b><br/>{_esc(inv.buyer.address)}"
+        + "".join(f"<br/>{_esc(t)}" for t in buyer_tax_lines(inv.buyer)),
         styles["InvBody"],
     )
     bank_addr = ", ".join(x for x in (bank.get("bank_name"), bank.get("branch"), bank.get("bank_address")) if x)
@@ -1982,21 +2143,32 @@ def _pdf_via_reportlab(inv: Invoice, totals: Totals) -> bytes:
     story.append(svc)
     story.append(Spacer(1, 4))
 
-    left_gst = [
-        ["CGST @ 9%", format_inr(totals.cgst)],
-        ["SGST @ 9%", format_inr(totals.sgst)],
-        ["IGST @ 18%", format_inr(totals.igst)],
-        ["Total GST", format_inr(totals.total_gst)],
-    ]
-    right_gst = [
-        ["Sub Total", format_inr(totals.subtotal)],
-        ["CGST @ 9%", format_inr(totals.cgst)],
-        ["SGST @ 9%", format_inr(totals.sgst)],
-        ["IGST @ 18%", format_inr(totals.igst)],
-        ["Total GST Tax", format_inr(totals.total_gst)],
-        *([["Round Off", format_round_off(totals.round_off)]] if totals.round_off is not None else []),
-        ["GRAND TOTAL", format_inr(totals.total)],
-    ]
+    zero = bool(getattr(inv, "zero_rated", False))
+    if zero:
+        # 5 Dec 2026 — export under LUT: no GST rows at all.
+        left_gst = [["EXPORT OF SERVICES", ""], *[[k, v] for k, v in export_rows(inv)]]
+        right_gst = [
+            ["Sub Total", format_inr(totals.subtotal)],
+            ["GST", "Not applicable (LUT)"],
+            *([["Round Off", format_round_off(totals.round_off)]] if totals.round_off is not None else []),
+            ["TOTAL AMOUNT PAYABLE", format_inr(totals.total)],
+        ]
+    else:
+        left_gst = [
+            [_gl[0], format_inr(totals.cgst)],
+            [_gl[1], format_inr(totals.sgst)],
+            [_gl[2], format_inr(totals.igst)],
+            ["Total GST", format_inr(totals.total_gst)],
+        ]
+        right_gst = [
+            ["Sub Total", format_inr(totals.subtotal)],
+            [_gl[0], format_inr(totals.cgst)],
+            [_gl[1], format_inr(totals.sgst)],
+            [_gl[2], format_inr(totals.igst)],
+            ["Total GST Tax", format_inr(totals.total_gst)],
+            *([["Round Off", format_round_off(totals.round_off)]] if totals.round_off is not None else []),
+            ["GRAND TOTAL", format_inr(totals.total)],
+        ]
     lg = Table(left_gst, colWidths=[50 * mm, 40 * mm])
     rg = Table(right_gst, colWidths=[50 * mm, 40 * mm])
     for tbl in (lg, rg):
@@ -2013,13 +2185,20 @@ def _pdf_via_reportlab(inv: Invoice, totals: Totals) -> bytes:
         ("TEXTCOLOR", (0, -1), (-1, -1), white),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
     ]))
+    if zero:
+        lg.setStyle(TableStyle([
+            ("SPAN", (0, 0), (-1, 0)),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("TEXTCOLOR", (0, 0), (-1, 0), navy),
+        ]))
     gst_row = Table([[lg, rg]], colWidths=[94 * mm, 94 * mm])
     story.append(gst_row)
     story.append(Spacer(1, 4))
 
     story.append(Paragraph(
-        f"<b>Amount Chargeable (in Words):</b> {_esc(totals.amount_in_words)}<br/>"
-        f"<b>Tax Amount (in Words):</b> {_esc(totals.tax_in_words)}",
+        f"<b>Amount Chargeable (in Words):</b> {_esc(totals.amount_in_words)}"
+        + ("" if zero else f"<br/><b>Tax Amount (in Words):</b> {_esc(totals.tax_in_words)}")
+        + (f"<br/><b>{_esc(inv.lut_line)}</b>" if inv.lut_line else ""),
         styles["InvBody"],
     ))
     story.append(Spacer(1, 4))

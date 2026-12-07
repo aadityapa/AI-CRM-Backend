@@ -52,6 +52,7 @@ class RaiseIn(BaseModel):
     description: str | None = Field(default=None, max_length=512)
     amount: float | None = None
     project_id: int | None = None
+    exchange_rate: float | None = None
     round_off: bool = False
 
 
@@ -103,6 +104,7 @@ def raise_plan_invoice(po_id: int, item_id: int, body: RaiseIn, db: Session = De
         db, po, item, invoice_number=body.invoice_number, invoice_date=body.invoice_date,
         due_date=body.due_date, description=body.description, amount=body.amount,
         project_id=body.project_id, round_off=body.round_off, user_id=user.id,
+        exchange_rate=body.exchange_rate,
     )
     db.commit()
     db.refresh(inv)

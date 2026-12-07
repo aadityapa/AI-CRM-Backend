@@ -76,6 +76,17 @@ ATTRITION_WARN_PCT = 20.0
 TENURE_BUCKETS = ((1, "< 1 yr"), (2, "1–2 yrs"), (4, "2–4 yrs"), (None, "4+ yrs"))
 
 
+def _inr_factor():
+    """0173 — 1 for a rupee invoice, else its exchange rate: every invoice
+    amount on the dashboards is in rupees (services/currency.py)."""
+    from services.currency import inr_factor_sql
+    return inr_factor_sql()
+
+
+def _x(col):
+    return (col * _inr_factor()).label(col.key)
+
+
 def _alert(out: list[dict], key: str, level: str, title: str, detail: str) -> None:
     """The Revenue report's alert shape (`key · level · title · detail`), so the
     same chip strip renders every tab."""
@@ -137,7 +148,7 @@ def _open_balances(db: Session, up_to: date, today: date) -> list[dict]:
     """Every open Tax invoice up to `up_to`, with its customer / project ids and
     whether it is past due today (the ageing rule: due_date, else +30 days)."""
     rows = db.execute(
-        select(Invoice.balance_amount, Invoice.invoice_date, Invoice.due_date,
+        select(_x(Invoice.balance_amount), Invoice.invoice_date, Invoice.due_date,
                Project.customer_id, Invoice.project_id)
         .join(Project, Project.id == Invoice.project_id)
         .where(Invoice.payment_status != PaymentStatus.PAID, Invoice.balance_amount > 0,
@@ -291,7 +302,7 @@ def _invoice_stages(db: Session, period: Period, customer_id=None, scoped=None) 
 
     def _rows(start, end):
         return db.execute(
-            select(stage, Invoice.sub_total)
+            select(stage, _x(Invoice.sub_total))
             .join(Project, Project.id == Invoice.project_id)
             .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
             .join(Customer, Customer.id == INVOICE_CUSTOMER_ID)

@@ -89,9 +89,14 @@ class PurchaseOrder(Base):
     #: its own end date, because invoices may still be in flight against it.
     renewed_from_po_id = sa.Column(sa.Integer, sa.ForeignKey("purchase_orders.id"),
                                    nullable=True, index=True)
+    #: 0173 (4 Dec 2026) — the currency the PO is raised in: "INR" | "USD".
+    #: Every invoice drawn on the PO is in the same currency (services/currency.py).
+    currency = sa.Column(sa.String(3), nullable=False, server_default="INR")
 
     renewed_from = relationship("PurchaseOrder", remote_side=[id], backref="renewals")
     allocations = relationship("POProjectAllocation", back_populates="po", cascade="all, delete-orphan")
+    employee_shares = relationship("POEmployeeShare", back_populates="po", cascade="all, delete-orphan",
+                                   order_by="POEmployeeShare.id")
     invoices = relationship("Invoice", back_populates="po")
     activity_log = relationship("POActivityLog", back_populates="po", cascade="all, delete-orphan",
                                 order_by="POActivityLog.timestamp")
@@ -113,6 +118,24 @@ class POProjectAllocation(Base):
     po = relationship("PurchaseOrder", back_populates="allocations")
     project = relationship("Project")
     contact = relationship("ContactPerson")
+
+
+class POEmployeeShare(Base):
+    """0173 (4 Dec 2026) — one PO divided between the people it pays for: each
+    employee's share of the PO value (before GST). An invoice from that
+    person's timesheet draws their share; the PO total moves as before."""
+
+    __tablename__ = "po_employee_shares"
+    id = sa.Column(sa.Integer, primary_key=True)
+    po_id = sa.Column(sa.Integer, sa.ForeignKey("purchase_orders.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    employee_id = sa.Column(sa.Integer, sa.ForeignKey("employees.id", ondelete="CASCADE"),
+                            nullable=False, index=True)
+    amount = sa.Column(sa.Numeric(14, 2), nullable=False)
+    consumed_amount = sa.Column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    __table_args__ = (sa.UniqueConstraint("po_id", "employee_id", name="uq_po_employee_share"),)
+
+    po = relationship("PurchaseOrder", back_populates="employee_shares")
 
 
 class POActivityLog(Base):
@@ -175,6 +198,14 @@ class Invoice(Base):
     # Per-invoice GST buyer state override (2-digit). Resolution:
     # invoice.buyer_state_code → branch.state (2-digit) → GSTIN[:2].
     buyer_state_code = sa.Column(sa.String(2), nullable=True)
+    #: 0173 (4 Dec 2026) — every amount on this invoice is in `currency`
+    #: ("INR" | "USD", from its PO). `exchange_rate` = rupees per 1 unit, typed
+    #: by Finance when the tax invoice is generated (NULL for INR); dashboards
+    #: add the invoice in rupees at that rate (services/currency.py).
+    currency = sa.Column(sa.String(3), nullable=False, server_default="INR")
+    exchange_rate = sa.Column(sa.Numeric(12, 4), nullable=True)
+    #: 0173 — GST 0 % on the PO: export of services under LUT, no tax at all.
+    zero_rated = sa.Column(sa.Boolean, nullable=False, server_default=sa.false())
     payment_status = sa.Column(pg_enum(PaymentStatus, "invoice_payment_status"), nullable=False,
                                server_default=PaymentStatus.UNPAID.value, index=True)
     paid_amount = sa.Column(sa.Numeric(14, 2), nullable=False, server_default="0")
@@ -310,6 +341,9 @@ class CustomerReceipt(Base):
     notes = sa.Column(sa.Text, nullable=True)
     #: Part of the amount not applied to any invoice (advance / on account).
     unallocated_amount = sa.Column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    #: 0173 — the currency the money came in ("INR" | "USD"); a receipt pays
+    #: only invoices in the same currency.
+    currency = sa.Column(sa.String(3), nullable=False, server_default="INR")
     #: TDS the customer withheld on the invoices this receipt settles (0136).
     tds_total = sa.Column(sa.Numeric(14, 2), nullable=False, server_default="0")
     #: Part of the credit that pays invoices from an earlier financial year, not

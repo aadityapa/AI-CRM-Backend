@@ -249,6 +249,7 @@ def _apply(db: Session, inv: Invoice, changes: dict) -> None:
         state_code_override=inv.buyer_state_code,
         items=[{"billing_hours": float(l.qty or 0), "rate_per_hour": float(l.rate or 0)} for l in inv.lines],
         subtotal=float(inv.sub_total or 0),
+        zero_rated=bool(getattr(inv, "zero_rated", False)),
     )
     apply_invoice_gst_totals(inv, gst)
     new_grand = Decimal(str(inv.grand_total or 0))

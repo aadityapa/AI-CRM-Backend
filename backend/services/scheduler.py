@@ -331,6 +331,10 @@ def run_recurring_invoices(db, *, today: date | None = None) -> dict:
                 continue
             po = db.get(PurchaseOrder, alloc.po_id)
             assert_po_allows_new_drawdown(po, action="auto-generate invoice")
+            if po is not None and (getattr(po, "currency", None) or "INR") != "INR":
+                # 0173 — a dollar invoice needs Finance's rupee rate.
+                skipped.append((ts, f"PO in {po.currency} — Finance raises it with the exchange rate"))
+                continue
 
             preview = timesheet_invoice_preview(db, ts)
             sub_total = Decimal(str(preview["totals"]["sub_total"]))

@@ -79,6 +79,7 @@ def project_out(p: Project) -> dict:
         "initial_no_billing_period": p.initial_no_billing_period,
         "status": getattr(p.status, "value", p.status),
         "billing_model": getattr(p, "billing_model", None) or "TM",
+        "currency": (getattr(p, "currency", None) or "INR"),
         "end_date": p.end_date.isoformat() if getattr(p, "end_date", None) else None,
         "closure": closure_out(p),
         "created_at": p.created_at.isoformat() if p.created_at else None,
@@ -127,6 +128,8 @@ def project_employee_out(pe: ProjectEmployee, emp: Employee | None = None) -> di
         "work_mode": getattr(pe.work_mode, "value", pe.work_mode) if pe.work_mode else None,
         "billing_rate": _num(pe.billing_rate),
         "billing_unit": getattr(pe.billing_unit, "value", pe.billing_unit),
+        # The currency the rate is in = the project's (0174).
+        "currency": (getattr(getattr(pe, "project", None), "currency", None) or "INR"),
         "is_active": pe.is_active,
         "is_exit": pe.is_exit,
         "exit_date": pe.exit_date.isoformat() if pe.exit_date else None,
@@ -209,6 +212,14 @@ def project_detail_out(db: Session, p: Project) -> dict:
         .order_by(ProjectEmployee.id)
     ).all()
     data["team"] = [project_employee_out(pe, emp) for pe, emp in team_rows]
+    # 5 Dec 2026: may the person on each assignment still be changed (Edit project ▸ Team)?
+    try:
+        from services.project_employee_swap import swap_blocks
+        blocks = swap_blocks(db, [pe for pe, _e in team_rows])
+        for row in data["team"]:
+            row["change_block"] = blocks.get(row["id"])
+    except Exception:  # pragma: no cover - never fails the page
+        pass
     comm_rows = db.execute(
         select(ProjectCommunicationMatrix)
         .where(ProjectCommunicationMatrix.project_id == p.id)

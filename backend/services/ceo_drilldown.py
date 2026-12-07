@@ -79,6 +79,22 @@ STAGE_TONE = {
 _LIVE_STAGES = ("awaiting_customer", "pending_einvoice", "unpaid", "partially_paid", "paid")
 
 
+def _inr_factor():
+    """0173 — 1 for a rupee invoice, else its exchange rate: every invoice
+    amount on the dashboards is in rupees (services/currency.py)."""
+    from services.currency import inr_factor_sql
+    return inr_factor_sql()
+
+
+def _cur_factor(code, rate):
+    from services.currency import factor
+    return factor(code, rate)
+
+
+def _x(col):
+    return (col * _inr_factor()).label(col.key)
+
+
 # --------------------------------------------------------------------------- shape helpers
 
 
@@ -196,6 +212,7 @@ _INVOICE_COLS = (
     Invoice.id, Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date, Invoice.sub_total,
     Invoice.tax_amount, Invoice.grand_total, Invoice.paid_amount, Invoice.balance_amount,
     Invoice.payment_status, Invoice.tds_deducted, Invoice.customer_approved_at, Invoice.irn_number,
+    Invoice.currency, Invoice.exchange_rate,
     Invoice.po_id, Invoice.project_id, Invoice.timesheet_id, Invoice.split_no, Invoice.split_start,
     Invoice.split_end, Invoice.kind,
 )
@@ -251,9 +268,11 @@ def load_invoices(db: Session, where: list, today: date, customer_id=None, proje
     for inv, cid, cname, pname, po_number, ts_year, ts_month in rows:
         f = facets.get(inv.id, {})
         stage = billing_rules.stage_of_invoice(inv)
-        paid, tds = _r(inv.paid_amount), _r(inv.tds_deducted)
-        balance = _r(inv.balance_amount) if stage != "paid" else 0.0
-        sub, grand = _r(inv.sub_total), _r(inv.grand_total)
+        # 0173 — a dollar invoice reads in rupees at its own rate.
+        k = float(_cur_factor(getattr(inv, "currency", None), getattr(inv, "exchange_rate", None)))
+        paid, tds = round(_r(inv.paid_amount) * k, 2), round(_r(inv.tds_deducted) * k, 2)
+        balance = round(_r(inv.balance_amount) * k, 2) if stage != "paid" else 0.0
+        sub, grand = round(_r(inv.sub_total) * k, 2), round(_r(inv.grand_total) * k, 2)
         tds_got, tds_open = tds_state.get(inv.id, (0.0, 0.0))
         due = billing_rules.effective_due(inv.due_date, inv.invoice_date)
         late = billing_rules.days_late(inv.due_date, inv.invoice_date, today) if balance > 0 else 0
@@ -270,7 +289,8 @@ def load_invoices(db: Session, where: list, today: date, customer_id=None, proje
             "branch": f.get("branch_name"),
             "po_id": inv.po_id, "po_number": po_number, "po_link": f"pos/{inv.po_id}" if inv.po_id else None,
             "part": f"Part {inv.split_no}" if inv.split_no else None,
-            "sub_total": _r(inv.sub_total), "tax": _r(inv.tax_amount), "grand_total": _r(inv.grand_total),
+            "sub_total": sub, "tax": round(_r(inv.tax_amount) * k, 2), "grand_total": grand,
+            "currency": getattr(inv, "currency", None) or "INR",
             "paid": paid, "tds": tds, "received": round(paid + tds, 2), "balance": balance,
             # 4 Nov 2026 (user rule: received can never read above billed) — the share of the
             # money received / still due that belongs to the value BEFORE GST, so these three
@@ -601,7 +621,7 @@ def m_collected(db, period: Period, today: date, customer_id=None, project_id=No
     account in the month it arrived. The same rule as the dashboard tile
     (`revenue_report._payments_in_window`), so this page adds up to it."""
     pay = db.execute(
-        select(InvoicePayment.id, InvoicePayment.payment_date, InvoicePayment.amount, InvoicePayment.payment_mode,
+        select(InvoicePayment.id, InvoicePayment.payment_date, _x(InvoicePayment.amount), InvoicePayment.payment_mode,
                InvoicePayment.reference_number, InvoicePayment.receipt_id,
                Invoice.id, Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date, Invoice.po_id,
                Customer.id, Customer.name, Project.id, Project.name, PurchaseOrder.po_number,
@@ -967,7 +987,7 @@ def m_dso(db, period: Period, today: date, customer_id=None, project_id=None, sc
     recent = load_invoices(db, [Invoice.invoice_date > as_of - timedelta(days=window), Invoice.invoice_date <= as_of],
                            today, customer_id, project_id)
     paid = db.execute(
-        select(InvoicePayment.amount, InvoicePayment.payment_date, Invoice.invoice_date, Project.customer_id)
+        select(_x(InvoicePayment.amount), InvoicePayment.payment_date, Invoice.invoice_date, Project.customer_id)
         .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
         .join(Project, Project.id == Invoice.project_id)
         .where(InvoicePayment.payment_date >= period.start, InvoicePayment.payment_date <= period.end,
@@ -1092,7 +1112,7 @@ def m_po(db, period: Period, today: date, customer_id=None, project_id=None, sco
     # monthly rate of everyone deployed now) → months of cover.
     billed = defaultdict(float)
     for pid, amt in db.execute(
-        select(Invoice.po_id, sa.func.coalesce(sa.func.sum(Invoice.sub_total), 0))
+        select(Invoice.po_id, sa.func.coalesce(sa.func.sum(Invoice.sub_total * _inr_factor()), 0))
         .where(Invoice.kind != InvoiceKind.PROFORMA.value, Invoice.invoice_date >= period.start,
                Invoice.invoice_date <= period.end, Invoice.po_id.isnot(None))
         .group_by(Invoice.po_id)

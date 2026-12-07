@@ -63,6 +63,8 @@ class MilestoneInvoiceIn(BaseModel):
     due_date: date | None = None
     po_id: int | None = None
     round_off: bool = False
+    #: 0173 — rupees per 1 unit on a dollar PO (required there).
+    exchange_rate: float | None = None
 
 
 def _item(db: Session, project_id: int, milestone_id: int) -> POBillingPlanItem:
@@ -122,7 +124,8 @@ def raise_milestone_invoice(project_id: int, milestone_id: int, body: MilestoneI
     item = _item(db, project_id, milestone_id)
     inv = ms.raise_milestone_invoice(
         db, project, item, invoice_number=body.invoice_number, invoice_date=body.invoice_date,
-        due_date=body.due_date, po_id=body.po_id, round_off=body.round_off, user_id=user.id)
+        due_date=body.due_date, po_id=body.po_id, round_off=body.round_off, user_id=user.id,
+        exchange_rate=body.exchange_rate)
     db.commit()
     db.refresh(inv)
     return envelope({"invoice": serialize_invoice(inv, detail=True, db=db),

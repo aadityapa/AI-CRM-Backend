@@ -247,6 +247,7 @@ def create_project(
         no_billing_period_days=body.no_billing_period_days,
         status=body.status,
         billing_model=body.billing_model,
+        currency=(body.currency or "INR").upper(),
     )
     for attr in (
         "holidays_billable", "weekoff_billable", "leave_billable", "comp_off_billable",
@@ -875,6 +876,31 @@ def get_project_history(
     return envelope(data=project_history(db, project))
 
 
+def _guard_currency_change(db: Session, project: Project, changes: dict) -> None:
+    """A project's currency may change only while nothing was invoiced on it and
+    no PO of the old currency is allocated to it (5 Dec 2026, 0174)."""
+    new = (changes.get("currency") or "INR").upper()
+    changes["currency"] = new
+    if new == (project.currency or "INR"):
+        return
+    from models.finance import Invoice, POProjectAllocation, PurchaseOrder
+    n = db.execute(select(func.count()).select_from(Invoice)
+                   .where(Invoice.project_id == project.id)).scalar() or 0
+    if n:
+        raise HTTPException(status_code=409, detail=(
+            f"The project's currency cannot change — {n} invoice(s) were raised on it in "
+            f"{project.currency or 'INR'}"))
+    other = db.execute(
+        select(PurchaseOrder.po_number)
+        .join(POProjectAllocation, POProjectAllocation.po_id == PurchaseOrder.id)
+        .where(POProjectAllocation.project_id == project.id, PurchaseOrder.currency != new)
+    ).scalars().first()
+    if other:
+        raise HTTPException(status_code=409, detail=(
+            f"PO {other} on this project is in {project.currency or 'INR'} — remove it from the "
+            "project first, or keep the project's currency"))
+
+
 def _guard_status_change(db: Session, project: Project, changes: dict) -> None:
     """Status edits must not side-step the close flow (25 Sep 2026).
 
@@ -940,6 +966,8 @@ def update_project(
             detail="hours_required_half_day cannot exceed hours_required_full_day",
         )
     _guard_status_change(db, project, changes)
+    if "currency" in changes:
+        _guard_currency_change(db, project, changes)
     for field, value in changes.items():
         setattr(project, field, value)
     # If opportunity changed and branch_id was not explicitly set, adopt opp.branch_id
@@ -1515,6 +1543,35 @@ def update_project_employee(
     db.commit()
     db.refresh(pe)
     return envelope(data=project_employee_out(pe), message="Project employee updated")
+
+
+class ChangeEmployeeIn(BaseModel):
+    employee_id: int
+    reason: str = Field(default="", max_length=500)
+
+
+@router.post("/{project_id}/employees/{pe_id}/change-employee")
+def change_project_employee_person(
+    project_id: int,
+    pe_id: int,
+    body: ChangeEmployeeIn,
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(write_pe),
+):
+    """Put another employee on this assignment (5 Dec 2026) — a mistaken mapping
+    corrected while nothing was billed or approved for the person on it."""
+    from services.project_employee_swap import change_employee
+    get_project_or_404(db, project_id)
+    pe = db.get(ProjectEmployee, pe_id)
+    if not pe or pe.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Project employee not found")
+    result = change_employee(db, pe, body.employee_id, body.reason)
+    db.commit()
+    db.refresh(pe)
+    msg = f"{result['old_name']} replaced by {result['name']} on this project"
+    if result["timesheets_moved"]:
+        msg += f" · {result['timesheets_moved']} draft timesheet(s) moved"
+    return envelope(data={**project_employee_out(pe), "change": result}, message=msg)
 
 
 # ---------------------------------------------------------------- timesheets

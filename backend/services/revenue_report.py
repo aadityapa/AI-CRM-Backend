@@ -136,6 +136,17 @@ TARGET_FY_PREFIX = "revenue.target_fy."   # + FY start year (2026 = FY 2026-27) 
 TARGET_MONTH_PREFIX = "revenue.target."   # + YYYY-MM
 
 
+def _inr_factor():
+    """0173 — 1 for a rupee invoice, else its exchange rate: every invoice
+    amount on the dashboards is in rupees (services/currency.py)."""
+    from services.currency import inr_factor_sql
+    return inr_factor_sql()
+
+
+def _x(col):
+    return (col * _inr_factor()).label(col.key)
+
+
 @dataclass(frozen=True)
 class Month:
     year: int
@@ -477,8 +488,8 @@ def _invoices_in_window(db: Session, start: date, end: date,
     rows = db.execute(
         select(
             Invoice.id, Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date,
-            Invoice.sub_total, Invoice.tax_amount, Invoice.grand_total,
-            Invoice.balance_amount, Invoice.payment_status,
+            _x(Invoice.sub_total), _x(Invoice.tax_amount), _x(Invoice.grand_total),
+            _x(Invoice.balance_amount), Invoice.payment_status,
             Customer.id, Customer.name,
             Project.id, Project.branch_id, Opportunity.opp_type, Opportunity.created_by,
             CustomerBranch.branch_name, Project.name,
@@ -537,9 +548,9 @@ def _payments_in_window(db: Session, start: date, end: date,
     # money still on account (not mapped to an invoice) is NOT on the dashboard —
     # it stays in Received Amount until Finance maps it.
     rows = db.execute(
-        select(Invoice.invoice_date, InvoicePayment.amount, INVOICE_CUSTOMER_ID, Invoice.project_id,
+        select(Invoice.invoice_date, _x(InvoicePayment.amount), INVOICE_CUSTOMER_ID, Invoice.project_id,
                InvoicePayment.payment_date, Invoice.id, InvoicePayment.receipt_id,
-               Timesheet.year, Timesheet.month, InvoicePayment.created_at, InvoicePayment.gst_part)
+               Timesheet.year, Timesheet.month, InvoicePayment.created_at, _x(InvoicePayment.gst_part))
         .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
         .join(Project, Project.id == Invoice.project_id)
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
@@ -561,7 +572,7 @@ def _payments_in_window(db: Session, start: date, end: date,
 def _open_invoices(db: Session, up_to: date,
                    customer_id: int | None = None, project_id: int | None = None) -> list[dict]:
     rows = db.execute(
-        select(Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date, Invoice.balance_amount,
+        select(Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date, _x(Invoice.balance_amount),
                Customer.name)
         .join(Project, Project.id == Invoice.project_id)
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
@@ -1040,8 +1051,17 @@ def _deployed_rows(db: Session, customer_id: int | None = None,
         q = q.where(project_clause(ProjectEmployee.project_id, project_id))
     rows = db.execute(q).all()
     history = _rate_history(db, [r[0] for r in rows])
+    # 0174: a $ project's rates are read in ₹ (its latest invoice rate, else Settings).
+    from services.currency import planning_rates
+    fx = planning_rates(db, [r[13] for r in rows])
+    if fx:
+        pe_project = {r[0]: r[13] for r in rows}
+        history = {pid: [(frm, (rate * float(fx[pe_project[pid]])) if rate is not None and pe_project[pid] in fx else rate, unit)
+                         for frm, rate, unit in rows_]
+                   for pid, rows_ in history.items()}
     return [{
-        "pe_id": r[0], "rate": _num(r[1]), "unit": r[2],
+        "pe_id": r[0], "rate": (_num(r[1]) * float(fx[r[13]])) if (r[13] in fx and r[1] is not None) else _num(r[1]),
+        "unit": r[2],
         # Exited with no date recorded = gone for good (never counted again).
         "start": r[4] or r[3], "exit": r[5] or (date(1900, 1, 1) if r[6] else None), "is_exit": bool(r[6]),
         "ctc": _num(r[8]) if r[8] is not None else None,
@@ -1318,7 +1338,7 @@ def _slip_days(db: Session, today: date, customer_id: int | None = None,
     time. Clamped at 0 (paying early does not pull the forecast forward — that
     would be planning on a favour) and at MAX_SLIP_DAYS.
     """
-    q = (select(InvoicePayment.amount, InvoicePayment.payment_date,
+    q = (select(_x(InvoicePayment.amount), InvoicePayment.payment_date,
                 Invoice.invoice_date, Invoice.due_date)
          .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
          .where(InvoicePayment.payment_date >= today - timedelta(days=365),
@@ -1504,7 +1524,7 @@ def _collections(db: Session, period: Period, invoices: list[dict], open_rows: l
                         if window_start < (i.get("issued_on") or i["invoice_date"]) <= as_of)
     outstanding = _sum(open_rows, "balance")
     dso = round(outstanding / billed_window * DSO_WINDOW_DAYS, 1) if billed_window > 0 else None
-    q = (select(InvoicePayment.amount, InvoicePayment.payment_date, Invoice.invoice_date)
+    q = (select(_x(InvoicePayment.amount), InvoicePayment.payment_date, Invoice.invoice_date)
          .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
          .where(InvoicePayment.payment_date >= period.start,
                 InvoicePayment.payment_date <= period.end))

@@ -103,7 +103,8 @@ def create_manual_invoice(db: Session, *, project_id: int, po: PurchaseOrder | N
                           invoice_number: str | None, invoice_date: date,
                           due_date: date | None = None, lines: list[LineIn] | None = None,
                           sub_total: Decimal | None = None, user_id: int | None = None,
-                          round_off: bool = False, require_number: bool = True) -> Invoice:
+                          round_off: bool = False, require_number: bool = True,
+                          exchange_rate=None) -> Invoice:
     from services.crm_common import next_sequence_number
     from services.finance import (
         apply_round_off, consume_po_for_invoice, ensure_po_covers, ensure_unique_invoice_number,
@@ -138,7 +139,12 @@ def create_manual_invoice(db: Session, *, project_id: int, po: PurchaseOrder | N
         line_rows.append(InvoiceLine(s_no=i, description=line.description, qty=line.qty,
                                      rate=line.rate, amount=amount))
     if total <= 0:
-        raise HTTPException(status_code=400, detail="The invoice amount must be more than ₹0")
+        raise HTTPException(status_code=400, detail="The invoice amount must be more than 0")
+    # 0173 — a dollar PO's invoice needs the rupee rate, checked before any write.
+    from services import currency as _cur
+    rate = _cur.clean_rate(exchange_rate)
+    if po is not None and _cur.is_foreign(po) and rate is None:
+        _cur.require_rate(po)   # a PO has no rate: names the currency and refuses
 
     tax_amount, grand_total, _gst = karnex_gst_tax_and_grand(
         db, po=po, project_id=project_id, lines=line_rows, sub_total=total)
@@ -158,6 +164,7 @@ def create_manual_invoice(db: Session, *, project_id: int, po: PurchaseOrder | N
     )
     db.add(invoice)
     db.flush()
+    _cur.apply_rate(invoice, rate)
     if round_off:
         apply_round_off(invoice, True)
     freeze_parties(db, invoice)

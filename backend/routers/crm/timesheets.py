@@ -2028,7 +2028,21 @@ def timesheet_po_options(
         ).all():
             billed_before[int(po_id)] = int(n or 0)
 
+    # 0173 — POs divided between employees: this employee's share of each.
+    from models import POEmployeeShare
+    shares_by_po: dict[int, dict] = {}
+    divided: set[int] = set()
+    po_ids_all = [po.id for po in pos]
+    if po_ids_all:
+        for sh in db.execute(select(POEmployeeShare).where(POEmployeeShare.po_id.in_(po_ids_all))).scalars():
+            divided.add(sh.po_id)
+            if ts.employee_id and sh.employee_id == ts.employee_id:
+                amt, used = float(sh.amount or 0), float(sh.consumed_amount or 0)
+                shares_by_po[sh.po_id] = {"amount": amt, "used": used, "balance": max(amt - used, 0.0)}
+
     allow_expired = split_po_rules()["allow_expired_po"]
+    from services.currency import project_currency
+    _project_cur = project_currency(db, ts.project_id)
     po_rows = []
     for po in pos:
         status = getattr(po.status, "value", po.status)
@@ -2039,6 +2053,10 @@ def timesheet_po_options(
         # dropdown labels it "(expired)"; a cancelled PO is never on the menu,
         # and a zero balance is caught by the balance check on generate.
         selectable = status != POStatus.CANCELLED.value and (allow_expired or not expired)
+        # 0174: a $ project draws $ POs only (and a ₹ project ₹ POs).
+        cur_mismatch = (getattr(po, "currency", None) or "INR") != _project_cur
+        if cur_mismatch:
+            selectable = False
         # Cancelled POs that never funded this project are noise, not options.
         if status == POStatus.CANCELLED.value and po.id not in alloc_by_po:
             continue
@@ -2062,7 +2080,13 @@ def timesheet_po_options(
             # "This employee's PO" = tagged to them OR billed for them before.
             "employee_match": bool(
                 (getattr(po, "employee_id", None) and po.employee_id == ts.employee_id)
-                or po.id in billed_before),
+                or po.id in billed_before or po.id in shares_by_po),
+            "currency": getattr(po, "currency", None) or "INR",
+            "currency_mismatch": cur_mismatch,
+            "zero_rated": po.tax_slab is not None and float(po.tax_slab) == 0,
+            # Divided between employees: None = not divided; else this
+            # person's share ({amount, used, balance}) or {"none": True}.
+            "employee_share": (shares_by_po.get(po.id) or {"none": True}) if po.id in divided else None,
             "tagged_to_employee": bool(getattr(po, "employee_id", None)
                                        and po.employee_id == ts.employee_id),
             "billed_before": billed_before.get(po.id, 0),
@@ -2196,6 +2220,7 @@ def timesheet_po_options(
         # Admin's split-PO rules (Settings ▸ Organisation ▸ Billing): the
         # dialog hides the split, caps the lines and marks expired POs off.
         "split_rules": split_po_rules(),
+        "project_currency": _project_cur,
     })
 
 
@@ -2383,6 +2408,9 @@ def generate_invoice_from_timesheet(
         db, po=po, project_id=ts.project_id, lines=[], sub_total=sub_total,
     )
     ensure_po_covers(po, po_draw_amount(sub_total))   # a PO covers the value before GST
+    from services.currency import ensure_po_matches_project, ensure_share_covers
+    ensure_po_matches_project(db, po, ts.project_id)   # 0174 — $ project, $ PO
+    ensure_share_covers(db, po, ts.employee_id, po_draw_amount(sub_total))
 
     # The Proforma is dated the day the GM raises it; Finance may correct the
     # date before converting. Due date = invoice date + the branch's invoice
@@ -2547,6 +2575,9 @@ def _raise_split_proformas(db: Session, ts: Timesheet, body: GenerateInvoiceIn,
             raise HTTPException(status_code=400, detail=f"PO {po.po_number} is cancelled")
         _refuse_expired_po(po, rules)
         ensure_po_covers(po, po_draw_amount(p["amount"]))   # names the PO in its 400
+        from services.currency import ensure_po_matches_project, ensure_share_covers
+        ensure_po_matches_project(db, po, ts.project_id)
+        ensure_share_covers(db, po, ts.employee_id, po_draw_amount(p["amount"]))
         pos[po.id] = po
         if db.execute(select(POProjectAllocation).where(
                 POProjectAllocation.po_id == po.id,

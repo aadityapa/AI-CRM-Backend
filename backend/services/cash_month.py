@@ -29,6 +29,17 @@ from models import Customer, CustomerReceipt, Invoice, InvoicePayment, Project, 
 TOP_CUSTOMERS = 5
 
 
+def _inr_factor():
+    """0173 — 1 for a rupee invoice, else its exchange rate: every invoice
+    amount on the dashboards is in rupees (services/currency.py)."""
+    from services.currency import inr_factor_sql
+    return inr_factor_sql()
+
+
+def _x(col):
+    return (col * _inr_factor()).label(col.key)
+
+
 def _num(v) -> float:
     try:
         return float(v or 0)
@@ -106,7 +117,7 @@ def cash_payments(db: Session, start: date, end: date, invoice_filters: list) ->
     from services.revenue_report import work_date
 
     rows = db.execute(
-        select(InvoicePayment.payment_date, InvoicePayment.amount,
+        select(InvoicePayment.payment_date, _x(InvoicePayment.amount),
                Timesheet.year, Timesheet.month, Invoice.invoice_date)
         .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
         .join(Project, Project.id == Invoice.project_id)

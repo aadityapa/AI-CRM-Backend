@@ -272,7 +272,13 @@ def _label_value_rows(cell, rows: list[tuple[str, Any]], widths: list[float], *,
 # ---------------------------------------------------------------- builder
 
 def build_invoice_docx(inv: ti.Invoice) -> bytes:
+    with ti.currency_context(inv):
+        return _build_invoice_docx(inv)
+
+
+def _build_invoice_docx(inv: ti.Invoice) -> bytes:
     totals = ti.compute_totals(inv)
+    _gl = ti.gst_labels(inv)
     seller = inv.seller or ti.seller_from_settings()
     bank = inv.bank or ti.bank_from_settings()
     title_rgb = (RGBColor.from_string(ti.PROFORMA_COLOR.lstrip("#").upper())
@@ -378,14 +384,21 @@ def build_invoice_docx(inv: ti.Invoice) -> bytes:
         c = cards.rows[1].cells[idx]
         _cell(c, name or "—", bold=True, size=9.5, valign=WD_CELL_VERTICAL_ALIGNMENT.TOP)
         _line(c, address or "—", size=8, color=MUTED_RGB, before=2)
-        p = _line(c, "", size=8, before=3)
-        _run(p, "GSTIN: ", size=8, color=MUTED_RGB)
-        _run(p, b.gstn or "—", size=8, bold=True)
-        _run(p, "     PAN: ", size=8, color=MUTED_RGB)
-        _run(p, b.pan or "—", size=8, bold=True)
-        p = _line(c, "", size=8)
-        _run(p, "State: ", size=8, color=MUTED_RGB)
-        _run(p, f"{b.state_name or '—'} ({b.state_code or '—'})", size=8, bold=True)
+        # A customer outside India has no GSTIN / PAN / state — leave the lines out.
+        blank = lambda v: str(v or "").strip() in ("", "—", "-")  # noqa: E731
+        if not (blank(b.gstn) and blank(b.pan)):
+            p = _line(c, "", size=8, before=3)
+            if not blank(b.gstn):
+                _run(p, "GSTIN: ", size=8, color=MUTED_RGB)
+                _run(p, _clean(b.gstn), size=8, bold=True)
+            if not blank(b.pan):
+                _run(p, ("     PAN: " if not blank(b.gstn) else "PAN: "), size=8, color=MUTED_RGB)
+                _run(p, _clean(b.pan), size=8, bold=True)
+        if not blank(b.state_name):
+            p = _line(c, "", size=8)
+            _run(p, "State: ", size=8, color=MUTED_RGB)
+            _run(p, _clean(b.state_name) + ("" if blank(b.state_code) else f" ({_clean(b.state_code)})"),
+                 size=8, bold=True)
     _no_split(cards.rows[1])
 
     _gap(doc)
@@ -443,8 +456,13 @@ def build_invoice_docx(inv: ti.Invoice) -> bytes:
     inner_l = half - gap_cm
     inner_r = half - gap_cm
 
-    lt_rows = [("GST Summary", ""), ("CGST (9%)", totals.cgst), ("SGST (9%)", totals.sgst),
-               ("IGST (18%)", totals.igst), ("Total GST", totals.total_gst)]
+    zero = bool(getattr(inv, "zero_rated", False))
+    if zero:
+        # 5 Dec 2026 — export under LUT: an "Export of services" box, no GST rows.
+        lt_rows = [("Export of services", ""), *ti.export_rows(inv)]
+    else:
+        lt_rows = [("GST Summary", ""), (_gl[0], totals.cgst), (_gl[1], totals.sgst),
+                   (_gl[2], totals.igst), ("Total GST", totals.total_gst)]
     lcell.text = ""
     lt = _table(lcell, len(lt_rows), 2, [inner_l * 0.55, inner_l * 0.45], margins=(0.09, 0.09, 0.2, 0.2))
     lt.alignment = WD_TABLE_ALIGNMENT.LEFT
@@ -453,19 +471,26 @@ def build_invoice_docx(inv: ti.Invoice) -> bytes:
         if i == 0:
             c0.merge(c1)
             _shade(c0, SOFT)
-            _cell(c0, "GST SUMMARY", bold=True, size=8, color=NAVY_RGB)
+            _cell(c0, k.upper(), bold=True, size=8, color=NAVY_RGB)
             continue
-        last = i == len(lt_rows) - 1
+        last = i == len(lt_rows) - 1 and not zero
         _cell(c0, k, size=8.5, bold=last, color=INK_RGB if last else MUTED_RGB)
-        _cell(c1, _money(v), size=8.5, bold=last, align=WD_ALIGN_PARAGRAPH.RIGHT)
+        _cell(c1, v if isinstance(v, str) else _money(v), size=8.5, bold=last or zero,
+              align=WD_ALIGN_PARAGRAPH.RIGHT)
     # python-docx keeps an empty first paragraph above a nested table — shrink it.
     _para(lcell.paragraphs[0], line=0.1)
 
-    rt_rows = [("Sub Total", totals.subtotal), ("CGST (9%)", totals.cgst), ("SGST (9%)", totals.sgst),
-               ("IGST (18%)", totals.igst), ("Total GST", totals.total_gst),
-               *([("Round Off", ti.format_round_off(totals.round_off))]
-                 if totals.round_off is not None else []),
-               ("Grand Total", totals.total)]
+    if zero:
+        rt_rows = [("Sub Total", totals.subtotal), ("GST", "Not applicable (LUT)"),
+                   *([("Round Off", ti.format_round_off(totals.round_off))]
+                     if totals.round_off is not None else []),
+                   ("Grand Total", totals.total)]
+    else:
+        rt_rows = [("Sub Total", totals.subtotal), (_gl[0], totals.cgst), (_gl[1], totals.sgst),
+                   (_gl[2], totals.igst), ("Total GST", totals.total_gst),
+                   *([("Round Off", ti.format_round_off(totals.round_off))]
+                     if totals.round_off is not None else []),
+                   ("Grand Total", totals.total)]
     rcell.text = ""
     rt = _table(rcell, len(rt_rows), 2, [inner_r * 0.5, inner_r * 0.5], margins=(0.09, 0.09, 0.2, 0.2))
     rt.alignment = WD_TABLE_ALIGNMENT.RIGHT
@@ -477,7 +502,7 @@ def build_invoice_docx(inv: ti.Invoice) -> bytes:
             _shade(c0, NAVY)
             _shade(c1, NAVY)
             _row_height(rt.rows[i], 0.75)
-            _cell(c0, "GRAND TOTAL", bold=True, size=10, color=WHITE_RGB)
+            _cell(c0, "TOTAL AMOUNT PAYABLE" if zero else "GRAND TOTAL", bold=True, size=10, color=WHITE_RGB)
             _cell(c1, value, bold=True, size=11, color=WHITE_RGB, align=WD_ALIGN_PARAGRAPH.RIGHT)
         else:
             bold = k in ("Sub Total", "Total GST")
@@ -488,12 +513,22 @@ def build_invoice_docx(inv: ti.Invoice) -> bytes:
     _gap(doc)
 
     # ---- amount in words ---------------------------------------------------
-    words = _table(doc, 1, 2, [half, half], margins=(0.12, 0.12, 0.25, 0.25))
-    for c, label, text in ((words.rows[0].cells[0], "AMOUNT CHARGEABLE (IN WORDS)", totals.amount_in_words),
-                           (words.rows[0].cells[1], "TAX AMOUNT (IN WORDS)", totals.tax_in_words)):
+    if zero:
+        words = _table(doc, 1, 1, [half * 2], margins=(0.12, 0.12, 0.25, 0.25))
+        word_cells = ((words.rows[0].cells[0], "AMOUNT CHARGEABLE (IN WORDS)", totals.amount_in_words),)
+    else:
+        words = _table(doc, 1, 2, [half, half], margins=(0.12, 0.12, 0.25, 0.25))
+        word_cells = ((words.rows[0].cells[0], "AMOUNT CHARGEABLE (IN WORDS)", totals.amount_in_words),
+                      (words.rows[0].cells[1], "TAX AMOUNT (IN WORDS)", totals.tax_in_words))
+    for c, label, text in word_cells:
         _shade(c, ZEBRA)
         _cell(c, label, bold=True, size=7, color=MUTED_RGB, valign=WD_CELL_VERTICAL_ALIGNMENT.TOP)
         _line(c, text, bold=True, italic=True, size=9, before=2)
+    if inv.lut_line:
+        # 0173 — GST 0 %: export of services under LUT.
+        _gap(doc, 3)
+        p = doc.add_paragraph()
+        _run(p, inv.lut_line, bold=True, size=8.5)
 
     _gap(doc)
 
