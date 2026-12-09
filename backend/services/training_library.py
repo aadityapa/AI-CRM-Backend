@@ -130,9 +130,10 @@ def verify(module_id: int, key: str, exp, sig: str, now: float | None = None) ->
         return False
 
 
-def file_url(module_id: int, key: str, *, preview: bool = False, now: float | None = None) -> str:
+def file_url(module_id: int, key: str, *, preview: bool = False, pdf: bool = False,
+             now: float | None = None) -> str:
     exp = int((now if now is not None else time.time()) + SIGNED_TTL_S)
-    tail = "/preview" if preview else ""
+    tail = "/preview" if preview else ("/pdf" if pdf else "")
     return f"/api/training-files/{int(module_id)}/{quote(key)}{tail}?exp={exp}&sig={sign(module_id, key, exp)}"
 
 
@@ -146,8 +147,118 @@ def files_out(module: TrainingModule, *, signed: bool = True, only: set[str] | N
             row["url"] = file_url(module.id, f["key"])
             if f.get("kind") in OFFICE_KINDS and f.get("source") == "onedrive":
                 row["preview_url"] = file_url(module.id, f["key"], preview=True)
+                if pdf_convertible(f):
+                    # 9 Dec 2026: Office files are shown as a PDF OneDrive makes — the Office
+                    # preview iframe answered 404 for app sign-ins and is cramped on a phone.
+                    row["pdf_url"] = file_url(module.id, f["key"], pdf=True)
         out.append(row)
     return out
+
+
+def pdf_convertible(f: dict) -> bool:
+    name = (f or {}).get("name") or ""
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return (f or {}).get("source") == "onedrive" and ext in ms_graph.PDF_CONVERTIBLE
+
+
+# ------------------------------------------------------------------ Office → PDF cache
+def _pdf_dir():
+    from pathlib import Path
+    from services.crm_common import CRM_UPLOAD_DIR
+    d = Path(CRM_UPLOAD_DIR) / "training_pdf"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def pdf_cache_path(f: dict):
+    """One cached PDF per OneDrive item and version (its `modified` stamp)."""
+    h = hashlib.sha1(f"{f.get('item_id')}|{f.get('modified') or ''}".encode()).hexdigest()[:20]
+    return _pdf_dir() / f"{h}.pdf"
+
+
+def pdf_for(f: dict):
+    """The file as a PDF on disk — converted by OneDrive once per version. Raises GraphError."""
+    p = pdf_cache_path(f)
+    if p.exists() and p.stat().st_size > 0:
+        return p
+    data = ms_graph.pdf_bytes(f["drive_id"], f["item_id"])
+    tmp = p.with_suffix(".part")
+    tmp.write_bytes(data)
+    tmp.replace(p)
+    return p
+
+
+# ------------------------------------------------------------------ keep in step with OneDrive
+#: A read of the library or of someone's courses starts a background sync when the
+#: last one is older than this — changes in the OneDrive folder show within minutes.
+SYNC_STALE_S = 120
+_sync_state = {"running": False, "last_start": 0.0}
+_sync_lock = __import__("threading").Lock()
+_SYNC_ADVISORY_KEY = 7310911
+
+
+def _locked_sync(db: Session, user=None) -> dict | None:
+    """sync_library under a Postgres advisory lock, so two app processes never sync at
+    once (the second one skips). SQLite: no lock."""
+    from sqlalchemy import text
+    if db.get_bind().dialect.name == "postgresql":
+        got = db.execute(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _SYNC_ADVISORY_KEY}).scalar()
+        if not got:
+            db.rollback()
+            return None
+    return sync_library(db, user)
+
+
+def sync_soon(*, force: bool = False) -> bool:
+    """Start a background OneDrive sync when the last one is stale. Never raises."""
+    if not ms_graph.configured():
+        return False
+    s = onedrive_settings()
+    if not (s["link"] or s["owner"]):
+        return False
+    now = time.time()
+    with _sync_lock:
+        if _sync_state["running"] or (not force and now - _sync_state["last_start"] < SYNC_STALE_S):
+            return False
+        _sync_state["running"], _sync_state["last_start"] = True, now
+
+    def run():
+        try:
+            from crm_db import get_session_factory
+            db = get_session_factory()()
+            try:
+                if not force:
+                    last = db.execute(select(func.max(TrainingCourse.last_synced_at))
+                                      .where(TrainingCourse.source == "onedrive")).scalar()
+                    if last is not None:
+                        if last.tzinfo is None:
+                            last = last.replace(tzinfo=timezone.utc)
+                        if (_now() - last).total_seconds() < SYNC_STALE_S:
+                            return
+                out = _locked_sync(db)
+                if out:
+                    log.info("training.onedrive_sync auto %s", out)
+            finally:
+                db.close()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("training.onedrive_sync auto failed: %s", exc)
+        finally:
+            with _sync_lock:
+                _sync_state["running"] = False
+
+    __import__("threading").Thread(target=run, name="training-onedrive-sync", daemon=True).start()
+    return True
+
+
+def run_sync_job(db: Session) -> dict:
+    """Scheduler job (every pass): read the OneDrive folder again."""
+    if not ms_graph.configured():
+        return {"skipped": "OneDrive not connected"}
+    s = onedrive_settings()
+    if not (s["link"] or s["owner"]):
+        return {"skipped": "no folder set"}
+    out = _locked_sync(db)
+    return out or {"skipped": "another process is syncing"}
 
 
 # ------------------------------------------------------------------ settings / status

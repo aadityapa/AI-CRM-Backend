@@ -119,6 +119,8 @@ COLUMNS: list[Col] = [
         attr="profile_type", lock="profile_type", width=12),
     Col("Date of Joining", "date_of_joining", "date", "Job", "DD/MM/YYYY", attr="date_of_joining",
         core=True),
+    Col("Trainee Joined Date", "trainee_joined_date", "date", "Job",
+        "Trainees only: the day they joined as a trainee (DD/MM/YYYY)", attr="trainee_joined_date"),
     Col("Based Location", "based_location", "text", "Job", "City they are based in",
         attr="based_location", max_len=120, core=True),
     Col("Work Location", "work_location", "text", "Job", "Customer site / city",

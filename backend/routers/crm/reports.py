@@ -50,6 +50,10 @@ PRODUCTIVITY_READ = subtab_gate("reports", "productivity", REPORTS_READ)
 #: Sales · Sales Manager (implied Sales) · Sales Head · Finance + Admin / CEO by
 #: role; a template's "Invoice Summary" tick admits anyone else.
 INVOICE_SUMMARY_READ = subtab_gate("reports", "invoice_summary", FINANCE_VIEW)
+#: Candidate Billing Data (9 Dec 2026): every Sales login (Sales · Sales Manager ·
+#: Sales Head) + Finance + Admin / CEO by role; a role's "Candidate Billing Data"
+#: tick admits anyone else.
+CANDIDATE_BILLING_READ = subtab_gate("reports", "candidate_billing", FINANCE_VIEW)
 
 
 def _respond(rows: list[dict], format: str | None, filename: str):
@@ -148,6 +152,55 @@ def invoice_summary_report(
                  "Tax Amount": r["tax_amount"], "Total Amount": r["total_amount"],
                  "Description": r["description"]} for g in data["groups"] for r in g["rows"]]
         return rows_to_csv(flat, f"invoice_summary_{data['month']}.csv")
+    return envelope(data)
+
+
+@router.get("/candidate-billing")
+def candidate_billing_report(
+    period: str = Query("month", description="month | quarter | fy | custom | all"),
+    month: str | None = Query(None, description="YYYY-MM anchor for month / quarter / fy"),
+    date_from: str | None = Query(None, description="YYYY-MM (custom)"),
+    date_to: str | None = Query(None, description="YYYY-MM (custom)"),
+    customer_id: int | None = Query(None, ge=1),
+    branch_id: int | None = Query(None, ge=0, description="0 = no branch on record"),
+    project_id: int | None = Query(None, ge=1),
+    employee_id: int | None = Query(None, ge=1),
+    owner_id: int | None = Query(None, ge=1, description="the Sales person who raised the deal"),
+    mine: bool = Query(False, description="only deals I raised"),
+    status: str | None = Query(None, description="CSV of Draft · Submitted · Approved · Rejected; blank = Approved"),
+    invoiced: str | None = Query(None, description="yes | no | proforma"),
+    search: str = Query(""),
+    min_hours: float | None = Query(None, ge=0),
+    sort: str = Query("month_desc"),
+    group_by: str | None = Query(None),
+    format: str | None = Query(None, description="csv | xlsx"),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(CANDIDATE_BILLING_READ),
+):
+    """Emp ID · Client · Resource Name · Billing Month · Hours · Days, one row per
+    timesheet (services/candidate_billing.py)."""
+    from services import candidate_billing as cb
+    statuses = None
+    if status is not None:
+        statuses = [s.strip() for s in status.split(",") if s.strip()] if status.strip().lower() != "all" \
+            else list(cb.STATUSES)
+    try:
+        data = cb.candidate_billing(db, period=period, anchor=month, date_from=date_from, date_to=date_to,
+                                    customer_id=customer_id, branch_id=branch_id, project_id=project_id,
+                                    employee_id=employee_id, owner_id=(user.id if mine else owner_id),
+                                    statuses=statuses, invoiced=(invoiced or None), search=search,
+                                    min_hours=min_hours, sort=sort, group_by=(group_by or None))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    fmt = (format or "").strip().lower()
+    stem = "candidate_billing_" + (data["window"]["label"] or "all").replace(" ", "_").replace("–", "to")
+    if fmt == "csv":
+        return Response(content=cb.to_csv(data["rows"]), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{stem}.csv"'})
+    if fmt == "xlsx":
+        return Response(content=cb.to_xlsx(data["rows"], data["window"]["label"], data["totals"]),
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f'attachment; filename="{stem}.xlsx"'})
     return envelope(data)
 
 

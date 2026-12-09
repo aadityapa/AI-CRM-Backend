@@ -37,6 +37,10 @@ class GraphError(RuntimeError):
     """A Graph call failed; the message is safe to show on the page."""
 
 
+class NotFound(GraphError):
+    """The item is gone from OneDrive (deleted, moved or replaced since the last sync)."""
+
+
 def missing_env() -> list[str]:
     return [k for k in ENV_KEYS if not (os.environ.get(k) or "").strip()]
 
@@ -94,7 +98,7 @@ def _get(path_or_url: str, params: dict | None = None) -> dict:
     except Exception as exc:  # noqa: BLE001
         raise GraphError(f"Could not reach OneDrive ({type(exc).__name__}).") from exc
     if r.status_code == 404:
-        raise GraphError("OneDrive says the folder or file was not found — check the owner email and folder path.")
+        raise NotFound("OneDrive says the folder or file was not found — check the owner email and folder path.")
     if r.status_code in (401, 403):
         raise GraphError("OneDrive refused access (" + str(r.status_code) + ") — the app needs Files.Read.All "
                          "(or Sites.Selected on this site) with admin consent granted.")
@@ -164,6 +168,8 @@ def preview_url(drive_id: str, item_id: str) -> str:
         raise
     except Exception as exc:  # noqa: BLE001
         raise GraphError(f"Could not reach OneDrive ({type(exc).__name__}).") from exc
+    if r.status_code == 404:
+        raise NotFound("This file was changed or moved in OneDrive — Orbit is refreshing the list, reopen it in a moment.")
     if r.status_code >= 400:
         raise GraphError(f"OneDrive could not make a preview ({r.status_code}).")
     url = (r.json() or {}).get("getUrl")
@@ -172,9 +178,34 @@ def preview_url(drive_id: str, item_id: str) -> str:
     return url
 
 
+#: Office files Graph can turn into a PDF (GET …/content?format=pdf).
+PDF_CONVERTIBLE = {"doc", "docx", "ppt", "pptx", "pps", "ppsx", "xls", "xlsx", "rtf", "odt", "odp", "ods"}
+
+
+def pdf_bytes(drive_id: str, item_id: str, limit: int = 120 * 1024 * 1024) -> bytes:
+    """The file converted to PDF by OneDrive — the same pages on a phone and a laptop."""
+    try:
+        r = _http().get(f"{GRAPH}/drives/{quote(drive_id)}/items/{quote(item_id)}/content",
+                        params={"format": "pdf"}, headers={"Authorization": f"Bearer {token()}"},
+                        timeout=120, follow_redirects=True)
+    except GraphError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise GraphError(f"Could not reach OneDrive ({type(exc).__name__}).") from exc
+    if r.status_code == 404:
+        raise NotFound("This file was changed or moved in OneDrive — Orbit is refreshing the list, reopen it in a moment.")
+    if r.status_code >= 400:
+        raise GraphError(f"OneDrive could not turn this file into a PDF ({r.status_code}).")
+    if not r.content.startswith(b"%PDF"):
+        raise GraphError("OneDrive did not send a PDF for this file.")
+    return r.content[:limit]
+
+
 def download_bytes(drive_id: str, item_id: str, limit: int = 40 * 1024 * 1024) -> bytes:
     url = download_url(drive_id, item_id)
     r = _http().get(url, timeout=60, follow_redirects=True)
+    if r.status_code == 404:
+        raise NotFound("This file was changed or moved in OneDrive.")
     if r.status_code >= 400:
         raise GraphError(f"OneDrive download failed ({r.status_code}).")
     return r.content[:limit]

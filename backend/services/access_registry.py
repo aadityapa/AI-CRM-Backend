@@ -360,6 +360,7 @@ SUB_TABS: dict[str, dict[str, str]] = {
         "opportunities": "Opportunities", "profiles": "Candidate Profiles",
         "productivity": "Recruiter Productivity", "financial": "Financial Reports",
         "revenue": "Revenue", "invoice_summary": "Invoice Summary",
+        "candidate_billing": "Candidate Billing Data",
         "customer_ledger": "Customer Ledger",
     },
     "finance-reports": {"profit": "Profit", "receivables": "Who owes us", "ledger": "Customer ledger"},
@@ -385,7 +386,7 @@ SUB_TABS: dict[str, dict[str, str]] = {
     # Applications and Training beside the first four.
     "my-workspace": {"home": "Home", "opportunities": "Open positions", "applications": "My applications",
                      "interviews": "AI interview reports", "training": "Training", "tests": "My test results",
-                     "today": "Today", "tasks": "Tasks", "resume": "Resume", "history": "History",
+                     "today": "Today", "tasks": "Tasks", "resume": "Resume", "history": "History", "profile": "My details",
                      "referrals": "Refer a friend", "team": "My team (reporting managers)"},
     "branch-policy": {
         "policy": "Policy & Billing", "opportunities": "Opportunities", "projects": "Projects",

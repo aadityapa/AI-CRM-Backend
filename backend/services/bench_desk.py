@@ -91,6 +91,14 @@ def today_ist() -> date:
 
 # ------------------------------------------------------------------ pure
 
+def karnex_start(emp) -> date | None:
+    """The day the person started with Karnex: the earlier of the trainee
+    joined date (trainees, 0175) and the full-time date of joining. Bench is
+    counted from here (9 Dec 2026)."""
+    dates = [d for d in (getattr(emp, "trainee_joined_date", None), emp.date_of_joining) if d]
+    return min(dates) if dates else None
+
+
 def bench_periods(joined: date | None, assignments: list[tuple[date | None, date | None]],
                   today: date) -> list[dict]:
     """The stretches with NO assignment, oldest first: {start, end (None = still
@@ -493,7 +501,7 @@ def _row(emp: Employee, dep: dict, assigns: list[dict], dn: dict, pn: dict, task
          last_act: date | None, resume: dict | None, login: int | None, today: date,
          group: dict | None = None, own: list[dict] | None = None) -> dict:
     own = own or []
-    periods = bench_periods(emp.date_of_joining,
+    periods = bench_periods(karnex_start(emp),
                             [(a["start"], a["end"]) for a in assigns] + own_spans(own), today)
     current = periods[-1] if periods and periods[-1]["end"] is None else None
     on_bench = dep.get("status") == BENCH
@@ -513,6 +521,8 @@ def _row(emp: Employee, dep: dict, assigns: list[dict], dn: dict, pn: dict, task
         "experience_years": float(emp.experience_years) if emp.experience_years is not None else None,
         "skills": [s for s in (emp.skills or []) if isinstance(s, str)],
         "work_location": emp.work_location, "date_of_joining": _iso(emp.date_of_joining),
+        "trainee_joined_date": _iso(getattr(emp, "trainee_joined_date", None)),
+        "karnex_start": _iso(karnex_start(emp)),
         "employment_type": emp.employment_type, "profile_type": getattr(emp.profile_type, "value", emp.profile_type),
         "status": DEPLOYED if not on_bench else BENCH,
         "bench_since": _iso(bench_since), "bench_days": bench_days, "bench_bucket": bench_bucket(bench_days),
@@ -646,7 +656,7 @@ def person(db: Session, employee_id: int, today: date | None = None) -> dict:
     row = _row(emp, dep.get(emp.id, {}), assigns, dn, pn, _task_counts(db, [emp.id], today).get(emp.id, {}),
                _last_activity(db, [emp.id]).get(emp.id), _resumes(db, [emp.id]).get(emp.id),
                login_ids(db, [emp]).get(emp.id), today, memberships(db, [emp.id]).get(emp.id), own)
-    periods = bench_periods(emp.date_of_joining,
+    periods = bench_periods(karnex_start(emp),
                             [(a["start"], a["end"]) for a in assigns] + own_spans(own), today)
     timeline = [{"kind": "project", "start": _iso(a["start"]), "end": _iso(a["end"]),
                  "project_id": a["project_id"], "project": a["project"], "customer": a["customer"],
@@ -655,7 +665,7 @@ def person(db: Session, employee_id: int, today: date | None = None) -> dict:
                  "days": ((a["end"] or today) - a["start"]).days + 1 if a["start"] else None,
                  "live": a["active"] and not a["exited"] and (a["end"] is None or a["end"] >= today)}
                 for a in assigns]
-    joined = emp.date_of_joining
+    joined = karnex_start(emp)
     timeline += [{"kind": "own_project", "start": _iso(o["start"]), "end": _iso(o["end"]),
                   "entry_id": o["entry_id"], "project": o["title"], "customer": o["organisation"],
                   "role": o["role"], "location": o["location"], "skills": o["skills"],

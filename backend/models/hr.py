@@ -58,6 +58,9 @@ class Employee(Base, TimestampMixin):
     #: Where the person is based (home office / city they report to) — beside
     #: the work location, which is the customer site (0163, 26 Nov 2026).
     based_location = sa.Column(sa.String(120), nullable=True)
+    #: Trainees (0175): the day they joined as a trainee. `date_of_joining` is
+    #: the full-time joining; bench is counted from the earlier of the two.
+    trainee_joined_date = sa.Column(sa.Date, nullable=True)
     role_title = sa.Column(sa.String(120), nullable=True)
     skills = sa.Column(JSONB, nullable=True)            # list of skill names
     experience_years = sa.Column(sa.Numeric(4, 1), nullable=True)

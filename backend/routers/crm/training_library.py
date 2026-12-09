@@ -112,6 +112,11 @@ class AssignUpdate(BaseModel):
 def _graph_call(fn, *a, **kw):
     try:
         return fn(*a, **kw)
+    except ms_graph.NotFound as exc:
+        # The item changed in OneDrive since the last sync — read the folder again now.
+        lib.sync_soon(force=True)
+        raise HTTPException(status_code=404, detail="This file was changed or moved in OneDrive. Orbit is "
+                            "refreshing the list — close the module and open it again in a minute.") from exc
     except ms_graph.GraphError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -160,6 +165,7 @@ def sync(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
 @router.get("/courses")
 def list_courses(include_inactive: bool = False, db: Session = Depends(get_crm_db),
                  user: CurrentUser = Depends(READ)):
+    lib.sync_soon()                       # OneDrive changes show within a couple of minutes
     return envelope(data=lib.library(db, include_inactive=include_inactive))
 
 
@@ -353,6 +359,20 @@ def preview(module_id: int, key: str, exp: str = "", sig: str = "", db: Session 
     return RedirectResponse(_graph_call(ms_graph.preview_url, f["drive_id"], f["item_id"]), status_code=302)
 
 
+@files_router.get("/{module_id}/{key}/pdf")
+def pdf(module_id: int, key: str, exp: str = "", sig: str = "", db: Session = Depends(get_crm_db)):
+    """An Office file as a PDF OneDrive makes (cached per version) — the same on a phone."""
+    f = _checked(db, module_id, key, exp, sig)
+    if not lib.pdf_convertible(f):
+        raise HTTPException(status_code=400, detail="This file cannot be shown as a PDF.")
+    path = _graph_call(lib.pdf_for, f)
+    from urllib.parse import quote as _q
+    name = (f.get("name") or "file").rsplit(".", 1)[0] + ".pdf"
+    return FileResponse(path, media_type="application/pdf",
+                        headers={"Content-Disposition": f"inline; filename*=UTF-8''{_q(name)}",
+                                 "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"})
+
+
 @files_router.get("/{module_id}/{key}")
 def get_file(module_id: int, key: str, request: Request, exp: str = "", sig: str = "", download: int = 0,
              db: Session = Depends(get_crm_db)):
@@ -375,6 +395,11 @@ def get_file(module_id: int, key: str, request: Request, exp: str = "", sig: str
         headers["Range"] = request.headers["range"]
     client = httpx.Client(timeout=60, follow_redirects=True)
     upstream = client.send(client.build_request("GET", url, headers=headers), stream=True)
+    if upstream.status_code == 404:
+        upstream.close(); client.close()
+        lib.sync_soon(force=True)
+        raise HTTPException(status_code=404, detail="This file was changed or moved in OneDrive. Orbit is "
+                            "refreshing the list — open the module again in a minute.")
     if upstream.status_code >= 400:
         upstream.close(); client.close()
         raise HTTPException(status_code=502, detail=f"OneDrive could not send the file ({upstream.status_code}).")

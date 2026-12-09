@@ -391,3 +391,108 @@ def my_team_task_delete(task_id: int, db: Session = Depends(get_crm_db), user: C
     employee_team.remove_task(db, emp, task_id)
     db.commit()
     return envelope(data={"id": task_id}, message="Task removed")
+
+
+# ---------------------------------------------------- 9 Dec 2026: My details
+# The person adds their own skills, contact, education and previous companies —
+# the same HR records RMG's Bench & Deployed page reads
+# (services/employee_self_profile.py).
+from services import employee_self_profile as selfp  # noqa: E402
+
+
+class BasicsIn(BaseModel):
+    skills: list[str] | None = None
+    phone: str | None = Field(default=None, max_length=32)
+    personal_email: str | None = Field(default=None, max_length=255)
+    based_location: str | None = Field(default=None, max_length=120)
+
+
+class EducationIn(BaseModel):
+    course: str = Field(max_length=255)
+    specialization: str | None = Field(default=None, max_length=255)
+    university: str | None = Field(default=None, max_length=255)
+    city: str | None = Field(default=None, max_length=120)
+    start: date | None = None
+    end: date | None = None
+
+
+class ExperienceIn(BaseModel):
+    company: str = Field(max_length=255)
+    title: str | None = Field(default=None, max_length=255)
+    city: str | None = Field(default=None, max_length=120)
+    current: bool = False
+    # "from" is a Python keyword — the JSON key stays "from".
+    start: date | None = Field(default=None, alias="from")
+    end: date | None = Field(default=None, alias="to")
+
+    model_config = {"populate_by_name": True}
+
+    def as_data(self) -> dict:
+        return {"company": self.company, "title": self.title, "city": self.city,
+                "current": self.current, "from": self.start, "to": self.end}
+
+
+@router.get("/profile")
+def my_profile(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    return envelope(data=selfp.profile(db, _me(db, user)))
+
+
+@router.put("/profile")
+def my_profile_save(payload: BasicsIn, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    emp = _me(db, user)
+    changed = selfp.update_basics(emp, payload.model_dump(exclude_unset=True))
+    db.commit()
+    return envelope(data=selfp.profile(db, emp),
+                    message=("Saved — " + ", ".join(changed) + " updated") if changed else "Nothing changed")
+
+
+@router.post("/profile/education")
+def my_education_add(payload: EducationIn, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    emp = _me(db, user)
+    selfp.save_education(db, emp, payload.model_dump(), None, svc.today_ist())
+    db.commit()
+    return envelope(data=selfp.profile(db, emp), message="Education added")
+
+
+@router.put("/profile/education/{row_id}")
+def my_education_edit(row_id: int, payload: EducationIn, db: Session = Depends(get_crm_db),
+                      user: CurrentUser = Depends(WRITE)):
+    emp = _me(db, user)
+    selfp.save_education(db, emp, payload.model_dump(), row_id, svc.today_ist())
+    db.commit()
+    return envelope(data=selfp.profile(db, emp), message="Education updated")
+
+
+@router.delete("/profile/education/{row_id}")
+def my_education_delete(row_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    from models.hr import EmployeeEducation
+    emp = _me(db, user)
+    selfp.delete_row(db, emp, EmployeeEducation, row_id, "Education entry")
+    db.commit()
+    return envelope(data=selfp.profile(db, emp), message="Education removed")
+
+
+@router.post("/profile/experience")
+def my_experience_add(payload: ExperienceIn, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    emp = _me(db, user)
+    selfp.save_experience(db, emp, payload.as_data(), None, svc.today_ist())
+    db.commit()
+    return envelope(data=selfp.profile(db, emp), message="Previous company added")
+
+
+@router.put("/profile/experience/{row_id}")
+def my_experience_edit(row_id: int, payload: ExperienceIn, db: Session = Depends(get_crm_db),
+                       user: CurrentUser = Depends(WRITE)):
+    emp = _me(db, user)
+    selfp.save_experience(db, emp, payload.as_data(), row_id, svc.today_ist())
+    db.commit()
+    return envelope(data=selfp.profile(db, emp), message="Previous company updated")
+
+
+@router.delete("/profile/experience/{row_id}")
+def my_experience_delete(row_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    from models.hr import EmployeeExperienceDetail
+    emp = _me(db, user)
+    selfp.delete_row(db, emp, EmployeeExperienceDetail, row_id, "Previous company")
+    db.commit()
+    return envelope(data=selfp.profile(db, emp), message="Previous company removed")

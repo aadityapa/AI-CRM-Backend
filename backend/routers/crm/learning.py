@@ -63,6 +63,8 @@ def _manager(db: Session, user):
 @router.get("")
 def my_learning(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
     me = _me(db, user)
+    from services import training_library as _lib
+    _lib.sync_soon()                      # pick up files added / replaced in OneDrive
     rows = learning.for_employee(db, me.id, employee_view=True)
     return envelope(data=rows, meta={"summary": learning.summary(rows)})
 
@@ -76,6 +78,8 @@ def my_results(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(RE
 
 @router.post("/progress/{progress_id}/open")
 def open_module(progress_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import training_library as _lib
+    _lib.sync_soon()
     return envelope(data=learning.open_module(db, _me(db, user), progress_id))
 
 

@@ -237,6 +237,7 @@ def serialize_employee(emp: Employee, db: Session | None = None, detail: bool = 
         data["permanent_address"] = emp.permanent_address
         data["work_location"] = emp.work_location
         data["based_location"] = getattr(emp, "based_location", None)
+        data["trainee_joined_date"] = _iso(getattr(emp, "trainee_joined_date", None))
         data["role_title"] = emp.role_title
         data["skills"] = emp.skills
         data["experience_years"] = _num(emp.experience_years)

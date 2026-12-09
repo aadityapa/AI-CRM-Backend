@@ -16,7 +16,7 @@ log = logging.getLogger("karnex.api")
 #: answers health checks. The only symptom is that all ~266 CRM endpoints 404.
 #: That has now happened twice, and both times it looked like a frontend bug.
 _MODULES: tuple[str, ...] = (
-    "access_templates", "me", "me_profile", "masters", "settings", "users_admin",
+    "access_templates", "referral_policy", "me", "me_profile", "masters", "settings", "users_admin",
     "notifications", "files", "customers", "opportunities", "opportunity_attachments",
     "requirements", "requirement_positions", "requirement_assignments", "resumes", "candidates", "candidate_profiles", "ai_interviews",
     "calendar", "table_preferences", "projects", "timesheets", "finance",

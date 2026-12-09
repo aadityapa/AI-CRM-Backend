@@ -190,3 +190,12 @@ def test_routes_and_registry():
     assert "gated_read(TAB)" in inspect.getsource(my_workspace)
     tables = {t for d in DATASETS for t in d.tables}
     assert {"employee_tasks", "employee_daily_activity", "employee_resumes", "employee_resume_versions"} <= tables
+
+
+def test_bench_counts_from_the_trainee_joined_date():
+    from types import SimpleNamespace as NS
+    emp = NS(trainee_joined_date=date(2026, 7, 6), date_of_joining=date(2026, 12, 7))
+    assert bd.karnex_start(emp) == date(2026, 7, 6)
+    assert bd.karnex_start(NS(trainee_joined_date=None, date_of_joining=date(2026, 12, 7))) == date(2026, 12, 7)
+    p = bd.bench_periods(bd.karnex_start(emp), [], date(2026, 12, 9))
+    assert p[0]["start"] == date(2026, 7, 6)

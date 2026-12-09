@@ -709,6 +709,13 @@ def run_bench_escalation_job(db=None) -> dict:
     return run_bench_escalation(db)
 
 
+def run_training_onedrive_sync_job(db=None) -> dict:
+    """Training library (9 Dec 2026): read the OneDrive folder again every pass, so a
+    file added, replaced or moved there reaches Orbit without anyone pressing Sync."""
+    from services.training_library import run_sync_job
+    return run_sync_job(db)
+
+
 JOBS = {
     "timesheet_reminders": ("scheduler.timesheet_reminders", run_timesheet_reminders),
     "revenue_month_close": ("scheduler.revenue_month_close", run_revenue_month_close),
@@ -727,11 +734,13 @@ JOBS = {
     "talent_pool_retention": ("scheduler.talent_pool_retention", run_talent_pool_retention_job),
     "talent_pool_freshness": ("scheduler.talent_pool_freshness", run_talent_pool_freshness_job),
     "bench_escalation": ("scheduler.bench_escalation", run_bench_escalation_job),
+    "training_onedrive_sync": ("scheduler.training_onedrive_sync", run_training_onedrive_sync_job),
 }
 
 #: Jobs that run on every scheduler pass (≈15 min) rather than once a day after
 #: the run hour — each keeps its own "already told" record.
-EVERY_PASS_JOBS = frozenset({"interview_feedback_due", "ai_interview_reminders", "talent_pool_index"})
+EVERY_PASS_JOBS = frozenset({"interview_feedback_due", "ai_interview_reminders", "talent_pool_index",
+                             "training_onedrive_sync"})
 
 
 def run_due_jobs(*, force: bool = False, only: str | None = None) -> dict:
