@@ -14,6 +14,8 @@ caller (`employee_team.member` — 404 otherwise).
                                                              module's final test) → questions (no answers)
     POST /api/my-workspace/learning/attempts/{id}            {answers: {question id: option}} → result
     GET  /api/my-workspace/learning/catalogue                courses to give (managers only)
+    GET  /api/my-workspace/learning/team-overview            my team, one row a person (10 Dec 2026)
+    POST /api/my-workspace/learning/team/{employee_id}/remind  nudge them to continue (10 Dec 2026)
     GET  /api/my-workspace/learning/team/{employee_id}       a team member's training
     POST /api/my-workspace/learning/team/{employee_id}       give them a course / modules
     GET  /api/my-workspace/learning/team/{employee_id}/results  their tests, question by question
@@ -130,6 +132,32 @@ def submit(attempt_id: int, body: AttemptIn, db: Session = Depends(get_crm_db), 
 def catalogue(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
     _manager(db, user)
     return envelope(data=learning.catalogue(db))
+
+
+@router.get("/team-overview")
+def team_overview(search: str = "", state: str = "", course_id: int | None = None,
+                  db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    """My Team ▸ Training: the same one-row-a-person overview, for my own people only."""
+    me = _me(db, user)
+    ids = team.team_ids(db, me)
+    out = learning.learners_overview(db, employee_ids=set(ids), search=search, state=state, course_id=course_id)
+    return envelope(data=out["rows"], meta={k: out[k] for k in ("counts", "summary", "courses")})
+
+
+class RemindIn(BaseModel):
+    assignment_id: int | None = None
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/team/{employee_id}/remind")
+def remind_member(employee_id: int, body: RemindIn, db: Session = Depends(get_crm_db),
+                  user: CurrentUser = Depends(READ)):
+    """Nudge one of my people to continue their course(s)."""
+    me = _me(db, user)
+    emp = team.member(db, me, employee_id)
+    out = learning.remind(db, emp, actor_name=user.full_name or user.username or "Your manager",
+                          assignment_id=body.assignment_id, note=body.note or "")
+    return envelope(data=out, message=out["message"])
 
 
 @router.get("/team/{employee_id}")

@@ -294,6 +294,32 @@ def catalogue(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(REA
     return envelope(data=learning.catalogue(db))
 
 
+@router.get("/learners")
+def learners(search: str = "", state: str = "", course_id: int | None = None,
+             db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    """Everyone who was given training: each course's progress and their test scores, one row
+    a person (Bench & Deployed ▸ Training plans, 10 Dec 2026). Opening a person shows the detail."""
+    out = learning.learners_overview(db, search=search, state=state, course_id=course_id)
+    return envelope(data=out["rows"], meta={k: out[k] for k in ("counts", "summary", "courses")})
+
+
+class RemindIn(BaseModel):
+    assignment_id: int | None = None
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/learners/{employee_id}/remind")
+def remind_learner(employee_id: int, body: RemindIn, db: Session = Depends(get_crm_db),
+                   user: CurrentUser = Depends(READ)):
+    """Nudge the person to continue their course(s) — bell, and email when employee mail is on."""
+    emp = db.get(Employee, employee_id)
+    if emp is None:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    out = learning.remind(db, emp, actor_name=user.full_name or user.username or "RMG",
+                          assignment_id=body.assignment_id, note=body.note or "")
+    return envelope(data=out, message=out["message"])
+
+
 @router.get("/assignments")
 def list_assignments(employee_id: int = Query(...), db: Session = Depends(get_crm_db),
                      user: CurrentUser = Depends(READ)):

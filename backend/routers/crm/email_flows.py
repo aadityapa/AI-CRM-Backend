@@ -424,6 +424,11 @@ EVENTS: list[dict] = [
      "description": "Sent to whoever gave the training and to the employee's Report Manager when the employee "
                     "submits a module test: the module, the score and whether they passed.",
      "default_roles": []},
+    {"event": "training.reminder",
+     "label": "Training reminder — the employee is nudged",
+     "description": "Sent to the employee when RMG / GM or their Report Manager presses Remind on the training "
+                    "overview: each course in progress, where they are and the due date, with an optional note.",
+     "default_roles": []},
     {"event": "employee.task_assigned",
      "label": "Task from RMG — the employee is told",
      "description": "Sent to the employee (their own login) when RMG / GM assign them a task on "

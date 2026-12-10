@@ -122,12 +122,13 @@ info "migration current=${CUR:-?} head=${HEAD:-?}"
 if [ "$CUR" != "$HEAD" ]; then
   DSN=$(py -c "import crm_db; print(crm_db.crm_database_url())" 2>/dev/null | tail -1)
   DUMP="$BACKUPS/karnex-predeploy-$STAMP.dump"
-  if command -v pg_dump >/dev/null && [ -n "$DSN" ] && sudo bash -c "pg_dump --format=custom --no-owner --file='$DUMP' '${DSN/postgresql+psycopg2/postgresql}'" 2>/tmp/pgdump.err; then
+  PGERR=$(mktemp)   # never a fixed /tmp name: a file left by another user cannot be overwritten
+  if command -v pg_dump >/dev/null && [ -n "$DSN" ] && sudo bash -c "pg_dump --format=custom --no-owner --file='$DUMP' '${DSN/postgresql+psycopg2/postgresql}'" 2>"$PGERR"; then
     ok "database backed up: $DUMP ($(sudo du -h "$DUMP" | cut -f1))"
   elif [ "${SKIP_BACKUP:-0}" = "1" ]; then
-    warn "database backup FAILED ($(head -c 200 /tmp/pgdump.err 2>/dev/null)) — continuing because SKIP_BACKUP=1"
+    warn "database backup FAILED ($(head -c 200 "$PGERR" 2>/dev/null)) — continuing because SKIP_BACKUP=1"
   else
-    die "database backup failed ($(head -c 300 /tmp/pgdump.err 2>/dev/null || echo 'pg_dump missing')). Take an RDS snapshot in the AWS console, then re-run with SKIP_BACKUP=1"
+    die "database backup failed ($(head -c 300 "$PGERR" 2>/dev/null || echo 'pg_dump missing')). Take an RDS snapshot in the AWS console, then re-run with SKIP_BACKUP=1"
   fi
   if command -v karnex-alembic >/dev/null; then sudo karnex-alembic upgrade head 2>&1 | tail -15 | sed 's/^/        /'
   else py -m alembic upgrade head 2>&1 | tail -15 | sed 's/^/        /'; fi

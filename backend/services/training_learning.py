@@ -834,3 +834,201 @@ def test_results(db: Session, employee_id: int) -> dict:
             "questions": scored["rows"],
         })
     return {"tests": out, "summary": results_summary(out)}
+
+
+# ------------------------------------------------------------------ learners overview (10 Dec 2026)
+LEARNER_STATES = ("overdue", "in_progress", "not_started", "completed")
+
+
+def learner_state(*, active: int, completed: int, overdue: bool, percent: int, tests: int) -> str:
+    """PURE. One word for where a person stands across every course they were given.
+    overdue  → an active course (or one of its modules) is past its due date
+    completed → nothing active left and at least one course finished
+    not_started → active courses, nothing done and no test taken
+    in_progress → everything else."""
+    if active and overdue:
+        return "overdue"
+    if not active:
+        return "completed" if completed else "not_started"
+    if percent == 0 and tests == 0:
+        return "not_started"
+    return "in_progress"
+
+
+def learners_overview(db: Session, *, employee_ids=None, search: str = "", state: str = "",
+                      course_id: int | None = None) -> dict:
+    """Every person who was given training, one row each: each course with its progress and the
+    module / file they are on, plus their test scores — so RMG / GM (Bench & Deployed ▸ Training
+    plans) and a Reporting Manager (My Team) see everyone at once and open a person only for the
+    detail. READ-ONLY: statuses are the stored ones (`reconcile` keeps them current on every read
+    and action of the person), so this page never writes. `employee_ids` limits it (My Team);
+    None = everyone. Batched: assignments, their progress / modules / tests / file rows, the
+    employees and every submitted attempt — a fixed number of queries for the whole page."""
+    from models.masters import Designation
+
+    q = select(TrainingAssignment).where(TrainingAssignment.status != "Cancelled")
+    if employee_ids is not None:
+        ids = list(employee_ids)
+        if not ids:
+            return {"rows": [], "counts": {k: 0 for k in LEARNER_STATES} | {"all": 0},
+                    "summary": {"people": 0, "tests": 0, "average": None}, "courses": []}
+        q = q.where(TrainingAssignment.employee_id.in_(ids))
+    assignments = list(db.execute(q.order_by(TrainingAssignment.created_at.desc())).scalars())
+    progress, mods, asmts, frows = _bundle(db, assignments)
+    by: dict[int, list] = {}
+    for p in progress:
+        by.setdefault(p.assignment_id, []).append(p)
+    emp_ids = {a.employee_id for a in assignments}
+    emps = {e.id: e for e in db.execute(select(Employee).where(Employee.id.in_(emp_ids))).scalars()} if emp_ids else {}
+    des_ids = {e.designation_id for e in emps.values() if e.designation_id}
+    desig = dict(db.execute(select(Designation.id, Designation.name).where(Designation.id.in_(des_ids))).all()) \
+        if des_ids else {}
+
+    # every submitted test of these people (scores only)
+    tests_of: dict[int, list[dict]] = {}
+    if assignments:
+        aq = (select(TrainingAttempt.score, TrainingAttempt.passed, TrainingAttempt.submitted_at,
+                     TrainingAttempt.file_key, TrainingAssignment.employee_id, TrainingAssignment.title,
+                     TrainingModule.title, TrainingModule.files)
+              .join(TrainingProgress, TrainingProgress.id == TrainingAttempt.progress_id)
+              .join(TrainingAssignment, TrainingAssignment.id == TrainingProgress.assignment_id)
+              .join(TrainingModule, TrainingModule.id == TrainingProgress.module_id)
+              .where(TrainingAssignment.id.in_([a.id for a in assignments]),
+                     TrainingAttempt.submitted_at.isnot(None))
+              .order_by(TrainingAttempt.submitted_at.desc()))
+        for score, passed, at, fkey, eid, course, module, files in db.execute(aq).all():
+            name = "Module test — all files"
+            if fkey:
+                f = next((x for x in (files or []) if isinstance(x, dict) and x.get("key") == fkey), None)
+                name = (f or {}).get("name") or fkey
+            tests_of.setdefault(eid, []).append({"score": _num(score), "passed": passed, "at": _iso(at),
+                                                 "test": name, "course": course, "module": module})
+
+    per: dict[int, list[dict]] = {}
+    for a in assignments:
+        out = assignment_out(a, by.get(a.id, []), mods, asmts, frows, for_employee=False)
+        cur = out["current"]
+        cur_file = None
+        if cur and cur.get("current_file"):
+            cur_file = next((f for f in cur["files"] if f["key"] == cur["current_file"]), None)
+        mods_brief = [_module_brief(m) for m in out["modules"]]
+        per.setdefault(a.employee_id, []).append({
+            "modules": mods_brief,
+            "last_activity": max([x for m in mods_brief for x in [m["last_activity"]] if x], default=None),
+            "id": out["id"], "course_id": out["course_id"], "title": out["title"], "status": out["status"],
+            "percent": out["percent"], "done": out["done"], "total": out["total"],
+            "files_done": out["files_done"], "files_total": out["files_total"],
+            "due_date": out["due_date"],
+            "overdue": bool(out["overdue"] or (out["status"] == "Active" and any(m["overdue"] for m in out["modules"]))),
+            "average_score": out["average_score"], "assigned_by_name": out["assigned_by_name"],
+            "created_at": out["created_at"], "completed_at": out["completed_at"],
+            "current_module": cur["title"] if cur else None,
+            "current_step": (cur_file or {}).get("name") or (cur["label"] if cur else None),
+            "waiting_test": bool(cur and (cur.get("final_waiting") or (cur_file or {}).get("test_waiting"))),
+        })
+
+    term = (search or "").strip().lower()
+    rows = []
+    for eid, courses in per.items():
+        e = emps.get(eid)
+        if not e or not e.is_active:
+            continue
+        if course_id and not any(c["course_id"] == course_id for c in courses):
+            continue
+        name = _name(e)
+        if term and term not in " ".join([name, e.employee_code or "", desig.get(e.designation_id, "") or "",
+                                          *[c["title"] for c in courses]]).lower():
+            continue
+        courses.sort(key=lambda c: (c["status"] != "Active", not c["overdue"], c["due_date"] or "9999"))
+        active = [c for c in courses if c["status"] == "Active"]
+        completed = sum(1 for c in courses if c["status"] == "Completed")
+        t = tests_of.get(eid, [])
+        scores = [x["score"] for x in t if x["score"] is not None]
+        pct = round(sum(c["percent"] for c in active) / len(active)) if active else (100 if completed else 0)
+        overdue = any(c["overdue"] for c in active)
+        st = learner_state(active=len(active), completed=completed, overdue=overdue, percent=pct, tests=len(t))
+        rows.append({
+            "employee_id": eid, "name": name, "employee_code": e.employee_code,
+            "designation": desig.get(e.designation_id) or e.role_title,
+            "state": st, "percent": pct, "active": len(active), "completed": completed, "overdue": overdue,
+            "courses": courses,
+            "tests": {"taken": len(t), "passed": sum(1 for x in t if x["passed"]),
+                      "not_passed": sum(1 for x in t if x["passed"] is False),
+                      "average": round(sum(scores) / len(scores), 1) if scores else None,
+                      "best": max(scores) if scores else None,
+                      "recent": t[:5]},
+            "last_activity": max([x for x in [t[0]["at"] if t else None,
+                                              *[c["last_activity"] or c["created_at"] for c in courses]] if x],
+                                 default=None),
+            "has_login": bool(e.user_id),
+        })
+    counts = {k: sum(1 for r in rows if r["state"] == k) for k in LEARNER_STATES}
+    counts["all"] = len(rows)
+    if state in LEARNER_STATES:
+        rows = [r for r in rows if r["state"] == state]
+    order = {"overdue": 0, "in_progress": 1, "not_started": 2, "completed": 3}
+    rows.sort(key=lambda r: (order[r["state"]], -(r["percent"] or 0), r["name"].lower()))
+    all_scores = [x["score"] for eid in per for x in tests_of.get(eid, []) if x["score"] is not None]
+    courses_list = sorted({(c["course_id"], c["title"]) for cs in per.values() for c in cs}, key=lambda x: x[1].lower())
+    return {"rows": rows, "counts": counts,
+            "summary": {"people": counts["all"], "tests": len(all_scores),
+                        "average": round(sum(all_scores) / len(all_scores), 1) if all_scores else None},
+            "courses": [{"id": i, "title": t} for i, t in courses_list]}
+
+
+def _module_brief(m: dict) -> dict:
+    """What the hover card on a course shows (10 Dec 2026): each module and each file with its
+    status, label and test score — no URLs, no descriptions."""
+    files = [{k: f.get(k) for k in ("key", "name", "kind", "status", "label", "has_test", "test_waiting",
+                                     "attempts", "last_score", "best_score", "passed", "opened_at", "done_at")}
+             for f in m["files"]]
+    stamps = [x for f in files for x in (f["opened_at"], f["done_at"]) if x] + \
+             [x for x in (m["opened_at"], m["done_at"]) if x]
+    return {k: m.get(k) for k in ("module_id", "position", "title", "status", "label", "minutes", "due_date",
+                                  "overdue", "done_at", "opened_at", "files_done", "files_total", "final_test",
+                                  "final_required", "final_waiting", "attempts", "last_score", "best_score",
+                                  "passed", "current_file")} | {"files": files, "last_activity": max(stamps, default=None)}
+
+
+REMIND_EVENT = "training.reminder"
+
+
+def remind(db: Session, emp: Employee, *, actor_name: str, assignment_id: int | None = None,
+           note: str = "") -> dict:
+    """A nudge to the person from the overview (10 Dec 2026): bell (+ email when employee mail is
+    on) naming each active course, where they are and its due date. Once a day per course."""
+    q = select(TrainingAssignment).where(TrainingAssignment.employee_id == emp.id,
+                                         TrainingAssignment.status == "Active")
+    if assignment_id:
+        q = q.where(TrainingAssignment.id == assignment_id)
+    assignments = list(db.execute(q).scalars())
+    if not assignments:
+        raise HTTPException(status_code=409, detail=f"{_name(emp)} has no course in progress to be reminded about.")
+    progress, mods, asmts, frows = _bundle(db, assignments)
+    by: dict[int, list] = {}
+    for p in progress:
+        by.setdefault(p.assignment_id, []).append(p)
+    lines = []
+    for a in assignments:
+        out = assignment_out(a, by.get(a.id, []), mods, asmts, frows, for_employee=False)
+        cur = out["current"]
+        where = ""
+        if cur:
+            f = next((x for x in cur["files"] if x["key"] == cur.get("current_file")), None)
+            where = f" — you are on {cur['title']}" + (f" · {f['name']}" if f else "")
+        due = f", due {out['due_date']}" if out["due_date"] else ""
+        lines.append(f"{a.title}: {out['percent']}% done{where}{due}.")
+    title = "Reminder: continue your training"
+    body = (f"{actor_name} asked you to continue your training. " + " ".join(lines) +
+            (f" Note: {note.strip()}" if (note or "").strip() else "") +
+            " Open My Workspace ▸ Training to carry on.")
+    from services.notify import notify_employee
+    key = f"training_remind:{emp.id}:{assignment_id or 'all'}:{date.today().isoformat()}"
+    with db.begin_nested():
+        reached = notify_employee(db, emp, title, body, "/admin/?view=crm&p=my-workspace&tab=training",
+                                  event=REMIND_EVENT, dedupe_key=key)
+    db.commit()
+    if not reached:
+        raise HTTPException(status_code=409, detail=f"{_name(emp)} has no login linked and employee emails are off — "
+                                                    "nothing could reach them.")
+    return {"courses": len(assignments), "message": f"Reminder sent to {_name(emp)}."}
