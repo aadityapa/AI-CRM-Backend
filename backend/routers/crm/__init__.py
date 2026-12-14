@@ -25,6 +25,7 @@ _MODULES: tuple[str, ...] = (
     "leave_policies", "leave_applications", "ai_assist", "email_outbox", "email_flows",
     "payroll", "rate_cards", "activity_log", "public_invoice", "customer_receipts", "tds_receipts", "receipt_mapping", "bank_accounts", "invoice_revisions", "backup", "support", "custom_roles",
     "screening_desk", "ai_costs", "my_interviews", "candidate_resumes", "talent_pool", "public_talent_pool", "public_careers", "expenses", "bench", "my_workspace", "training", "public_resume", "joining_documents", "employee_career", "po_billing_plan", "project_milestones", "training_library", "learning",
+    "leave_desk", "leave_holidays", "mentors",
 )
 
 

@@ -132,6 +132,25 @@ class LeaveApplication(Base):
     applied_at = sa.Column(sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False)
     decided_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
     decided_by = sa.Column(sa.Integer, sa.ForeignKey(USERS_FK), nullable=True)
+    # --- 11 Dec 2026 (0176): company leave + the reporting manager → HR flow ----
+    #: The company policy the request was made under (NULL = project / older leave).
+    company_policy_id = sa.Column(sa.Integer, nullable=True, index=True)
+    #: "any" = the reporting manager OR HR approves; "both" = RM first, then HR.
+    approval_mode = sa.Column(sa.String(8), nullable=True)
+    #: The reporting manager at the time of applying (employees.id).
+    rm_employee_id = sa.Column(sa.Integer, nullable=True, index=True)
+    rm_decision = sa.Column(sa.String(12), nullable=True)   # Approved | Rejected
+    rm_decided_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
+    rm_decided_by = sa.Column(sa.Integer, nullable=True)
+    rm_note = sa.Column(sa.Text, nullable=True)
+    hr_decision = sa.Column(sa.String(12), nullable=True)
+    hr_decided_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
+    hr_decided_by = sa.Column(sa.Integer, nullable=True)
+    hr_note = sa.Column(sa.Text, nullable=True)
+    #: Paid leave or not (from the policy rule); NULL for project leave.
+    is_paid = sa.Column(sa.Boolean, nullable=True)
+    #: First_Half | Second_Half for a half day.
+    half_day_part = sa.Column(sa.String(12), nullable=True)
 
     employee = relationship("Employee")
     leave_type = relationship("LeavePolicyType")

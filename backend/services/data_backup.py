@@ -114,6 +114,7 @@ DATASETS: tuple[Dataset, ...] = (
              "training_courses", "training_modules", "training_assessments", "training_assignments",
              "training_progress", "training_file_progress", "training_attempts",
              "leave_accrual_events", "leave_applications", "leave_policy_types", "leave_credit_concepts",
+             "company_leave_policies", "company_leave_rules", "employee_mentors", "mentor_checkins", "company_holidays",
              "departments", "designations", "locations", "skills", "document_types")),
     Dataset("users", "Users & Access",
             "CRM users (no passwords), roles, profiles, access templates, action permissions, preferences",

@@ -138,7 +138,8 @@ def my_home(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)
     today = svc.today_ist()
     person = svc.person(db, emp.id, today)
     r = resume.load(db, emp)
-    return envelope(data=portal.overview(db, emp, person, {"percent": r["completeness"]["percent"]}))
+    return envelope(data=portal.overview(db, emp, person, {"percent": r["completeness"]["percent"]},
+                                         login_email=user.email))
 
 
 @router.get("/opportunities")
@@ -167,13 +168,13 @@ def my_applications(db: Session = Depends(get_crm_db), user: CurrentUser = Depen
 
 @router.get("/interviews")
 def my_interviews(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
-    return envelope(data=portal.interviews(db, _me(db, user)))
+    return envelope(data=portal.interviews(db, _me(db, user), login_email=user.email))
 
 
 @router.get("/interviews/{kind}/{item_id}")
-def my_interview_report(kind: str, item_id: int, db: Session = Depends(get_crm_db),
+def my_interview_report(kind: str, item_id: str, db: Session = Depends(get_crm_db),
                         user: CurrentUser = Depends(READ)):
-    return envelope(data=portal.interview_report(db, _me(db, user), kind, item_id))
+    return envelope(data=portal.interview_report(db, _me(db, user), kind, item_id, login_email=user.email))
 
 
 @router.get("/training")

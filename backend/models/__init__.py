@@ -77,3 +77,6 @@ from models.training_library import (  # noqa: F401
     TrainingAssessment, TrainingAssignment, TrainingAttempt, TrainingCourse, TrainingFileProgress, TrainingModule,
     TrainingProgress,
 )
+from models.company_leave import (  # noqa: F401
+    CompanyHoliday, CompanyLeavePolicy, CompanyLeaveRule, EmployeeMentor, MentorCheckin,
+)

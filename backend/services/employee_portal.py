@@ -40,7 +40,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from models import (AiInterviewLink, CandidateProfile, Employee, Requirement,
+from models import (AiInterviewLink, Candidate, CandidateProfile, Employee, Requirement,
                     RequirementActivityLog, Resume)
 
 log = logging.getLogger("karnex.crm.employee_portal")
@@ -353,25 +353,81 @@ def apply(db: Session, emp: Employee, user, requirement_id: int, note: str | Non
 
 
 # ---------------------------------------------------------------- AI interviews
+# 11 Dec 2026: an employee's AI interviews may sit under ANY of their mailboxes
+# (official · personal · login) and on more than one candidate record, and an
+# interview run from the Interview Platform (HR Setup) has no Orbit AI L1 link
+# at all — Bini Viswanath had 11 such interviews and saw none. Every reader
+# below works from all of them.
 
-def _ai_links(db: Session, cid: int | None) -> list[AiInterviewLink]:
-    if not cid:
+def _real_email(v) -> str | None:
+    e = str(v or "").strip().lower()
+    if not e or "@" not in e:
+        return None
+    if e.endswith("@import.karnex.in") or "noemail.karnex.local" in e:
+        return None
+    return e
+
+
+def person_emails(emp: Employee, login_email: str | None = None) -> list[str]:
+    """Every mailbox the person is known by (official · personal · login). PURE."""
+    out: list[str] = []
+    for v in (emp.email, emp.personal_email, login_email):
+        e = _real_email(v)
+        if e and e not in out:
+            out.append(e)
+    return out
+
+
+def candidate_ids_for(db: Session, emp: Employee, emails: list[str]) -> list[int]:
+    """Every candidate record behind the person: the one they joined from plus
+    every candidate whose email is one of theirs."""
+    ids: list[int] = []
+    first = candidate_id_for(db, emp)
+    if first:
+        ids.append(int(first))
+    if emails:
+        try:
+            from sqlalchemy import func
+            for (cid,) in db.execute(select(Candidate.id).where(func.lower(func.trim(Candidate.email)).in_(emails))):
+                if cid and int(cid) not in ids:
+                    ids.append(int(cid))
+        except Exception:  # noqa: BLE001
+            log.warning("employee portal: candidate lookup by email failed", exc_info=True)
+    return ids
+
+
+def _ai_links(db: Session, cids: list[int]) -> list[AiInterviewLink]:
+    if not cids:
         return []
-    return db.execute(select(AiInterviewLink).where(AiInterviewLink.candidate_id == cid)
+    return db.execute(select(AiInterviewLink).where(AiInterviewLink.candidate_id.in_(cids))
                       .order_by(AiInterviewLink.created_at.desc())).scalars().all()
 
 
-def _training_interviews(db: Session, emp: Employee, cid: int | None):
+def _training_interviews(db: Session, emp: Employee, cids: list[int]):
     from sqlalchemy import or_
 
     from models.training import TrainingInterview, TrainingPlan
     conds = [TrainingPlan.employee_id == emp.id]
-    if cid:
-        conds.append(TrainingPlan.candidate_id == cid)
+    if cids:
+        conds.append(TrainingPlan.candidate_id.in_(cids))
     return db.execute(
         select(TrainingInterview, TrainingPlan.title)
         .join(TrainingPlan, TrainingPlan.id == TrainingInterview.plan_id)
         .where(or_(*conds)).order_by(TrainingInterview.created_at.desc())).all()
+
+
+def _platform_records(emails: list[str], covered: set[str]) -> list[dict]:
+    """Interview records under the person's emails that no AI L1 link and no
+    training interview already lists (run from the Interview Platform)."""
+    if not emails:
+        return []
+    try:
+        from auth_db import default_db_target, interview_records_by_emails
+        rows = interview_records_by_emails(default_db_target(), emails)
+    except Exception:  # noqa: BLE001
+        log.warning("employee portal: interview record read failed", exc_info=True)
+        return []
+    return [r for r in rows if r.get("id") and r["id"] not in covered]
 
 
 def _record_scores(record_ids: list[str]) -> dict[str, dict]:
@@ -388,19 +444,24 @@ def _record_scores(record_ids: list[str]) -> dict[str, dict]:
         return {}
 
 
-def interviews(db: Session, emp: Employee) -> list[dict]:
+def interviews(db: Session, emp: Employee, login_email: str | None = None) -> list[dict]:
     """Every AI interview the person took or has been invited to, newest first."""
-    cid = candidate_id_for(db, emp)
-    links = _ai_links(db, cid)
+    emails = person_emails(emp, login_email)
+    cids = candidate_ids_for(db, emp, emails)
+    links = _ai_links(db, cids)
     try:
         from services.training_plans import sync_interviews
-        trows = _training_interviews(db, emp, cid)
+        trows = _training_interviews(db, emp, cids)
         if sync_interviews(db, [iv for iv, _ in trows]):
             db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
         trows = []
-    scores = _record_scores([l.interview_record_id for l in links] + [iv.interview_record_id for iv, _ in trows])
+    covered = {str(x) for x in ([l.interview_record_id for l in links]
+                                + [iv.interview_record_id for iv, _ in trows]) if x}
+    platform = _platform_records(emails, covered)
+    scores = _record_scores([l.interview_record_id for l in links] + [iv.interview_record_id for iv, _ in trows]
+                            + [r["id"] for r in platform])
     titles = {}
     req_ids = {l.requirement_id for l in links if l.requirement_id}
     if req_ids:
@@ -439,6 +500,20 @@ def interviews(db: Session, emp: Employee) -> list[dict]:
             "skills": list(iv.skills or []),
             "has_report": bool(iv.interview_record_id),
         })
+    for r in platform:
+        s = scores.get(r["id"]) or {}
+        out.append({
+            "kind": "platform", "id": r["id"], "kind_label": "AI interview",
+            "title": (r.get("job_title") or "AI interview").strip(),
+            "status": ("not_attempted" if s.get("not_attempted") else
+                       "completed" if (r.get("has_report") or r.get("submitted")) else "invited"),
+            "voided": False,
+            "when": r.get("updated_at_ist") or r.get("created_at_ist"),
+            "overall": s.get("overall_score_percent"),
+            "technical": s.get("technical_score_percent"),
+            "communication": s.get("communication_score_percent"),
+            "has_report": bool(r.get("has_report")),
+        })
     out.sort(key=lambda r: r["when"] or "", reverse=True)
     return out
 
@@ -467,28 +542,41 @@ def learning_report(record: dict | None) -> dict:
     return out
 
 
-def interview_report(db: Session, emp: Employee, kind: str, item_id: int) -> dict:
+def interview_report(db: Session, emp: Employee, kind: str, item_id, login_email: str | None = None) -> dict:
     """One report — only for an interview that is this person's (404 otherwise)."""
-    cid = candidate_id_for(db, emp)
+    emails = person_emails(emp, login_email)
+    cids = candidate_ids_for(db, emp, emails)
     rid = None
     head: dict = {}
+    if kind in ("ai_l1", "training"):
+        try:
+            item_id = int(item_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=404, detail="Interview not found")
     if kind == "ai_l1":
         link = db.get(AiInterviewLink, item_id)
-        if link is None or not cid or link.candidate_id != cid:
+        if link is None or link.candidate_id not in cids:
             raise HTTPException(status_code=404, detail="Interview not found")
         rid = link.interview_record_id
         head = {"kind_label": "AI L1 interview", "voided": link.voided_at is not None,
                 "when": _iso(link.completed_at or link.created_at)}
     elif kind == "training":
-        rows = [(iv, t) for iv, t in _training_interviews(db, emp, cid) if iv.id == item_id]
+        rows = [(iv, t) for iv, t in _training_interviews(db, emp, cids) if iv.id == item_id]
         if not rows:
             raise HTTPException(status_code=404, detail="Interview not found")
         iv, title = rows[0]
         rid = iv.interview_record_id
         head = {"kind_label": "Practice interview" if iv.kind == "practice" else "Training re-interview",
                 "voided": False, "when": _iso(iv.completed_at) or iv.scheduled_at, "plan": title}
+    elif kind == "platform":
+        rec = next((r for r in _platform_records(emails, set()) if r["id"] == str(item_id)), None)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Interview not found")
+        rid = rec["id"]
+        head = {"kind_label": "AI interview", "voided": False,
+                "when": rec.get("updated_at_ist") or rec.get("created_at_ist")}
     else:
-        raise HTTPException(status_code=400, detail="kind must be ai_l1 or training")
+        raise HTTPException(status_code=400, detail="kind must be ai_l1, training or platform")
     if not rid:
         return {**head, "available": False, "message": "The report is not ready yet."}
     try:
@@ -530,7 +618,8 @@ def training(db: Session, emp: Employee) -> list[dict]:
 
 # ---------------------------------------------------------------- home
 
-def overview(db: Session, emp: Employee, person: dict, resume_info: dict) -> dict:
+def overview(db: Session, emp: Employee, person: dict, resume_info: dict,
+             login_email: str | None = None) -> dict:
     """The figures the home page opens with."""
     tasks = person.get("tasks") or []
     open_tasks = [t for t in tasks if t.get("status") in ("Open", "In_Progress")]
@@ -540,7 +629,7 @@ def overview(db: Session, emp: Employee, person: dict, resume_info: dict) -> dic
         log.warning("employee portal: open roles failed", exc_info=True)
         roles = {"roles": [], "counts": {"open": 0, "good_fit": 0, "applied": 0}}
     apps = applications(db, emp)
-    ivs = interviews(db, emp)
+    ivs = interviews(db, emp, login_email)
     return {
         "tasks_open": len(open_tasks),
         "tasks_overdue": sum(1 for t in open_tasks if t.get("overdue")),

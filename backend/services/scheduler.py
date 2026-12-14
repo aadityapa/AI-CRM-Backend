@@ -76,6 +76,11 @@ DEFAULTS = {
     #: and interview attribution are KEPT — the cost report needs them for
     #: years (prompt_logger.prune_prompt_log_text). 28 Sep 2026.
     "scheduler.prompt_log_retention": "true",
+    #: Company leave policies (11 Dec 2026): credit each month's leave and apply the
+    #: year-end rule (services/company_leave). Idempotent per month.
+    "scheduler.company_leave_credit": "true",
+    #: Friday nudge to mentors who have not written this week's check-in.
+    "scheduler.mentor_checkin_reminders": "true",
 }
 
 LAST_RUN_PREFIX = "scheduler.last_run."
@@ -625,6 +630,18 @@ def run_employee_separations_job(db, today: date | None = None) -> dict:
     return run_employee_separations(db, today)
 
 
+def run_company_leave_credit_job(db, today: date | None = None) -> dict:
+    """Credit company-policy leave for the month and apply the year end (11 Dec 2026)."""
+    from services.company_leave import run_credit_job
+    return run_credit_job(db, today)
+
+
+def run_mentor_checkin_reminders_job(db, today: date | None = None) -> dict:
+    """Friday onwards: remind mentors of this week's check-in (services/mentors)."""
+    from services.mentors import run_checkin_reminders
+    return run_checkin_reminders(db, today)
+
+
 def run_release_reminders_job(db, today: date | None = None) -> dict:
     """Planned releases 30 / 15 / 5 / 2 / 1 days away → remind Sales Manager /
     Sales Head / RMG (services/pe_release, 4 Nov 2026)."""
@@ -735,6 +752,8 @@ JOBS = {
     "talent_pool_freshness": ("scheduler.talent_pool_freshness", run_talent_pool_freshness_job),
     "bench_escalation": ("scheduler.bench_escalation", run_bench_escalation_job),
     "training_onedrive_sync": ("scheduler.training_onedrive_sync", run_training_onedrive_sync_job),
+    "company_leave_credit": ("scheduler.company_leave_credit", run_company_leave_credit_job),
+    "mentor_checkin_reminders": ("scheduler.mentor_checkin_reminders", run_mentor_checkin_reminders_job),
 }
 
 #: Jobs that run on every scheduler pass (≈15 min) rather than once a day after

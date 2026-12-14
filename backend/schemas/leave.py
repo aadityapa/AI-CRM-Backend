@@ -249,10 +249,13 @@ class LeaveApplicationCreate(BaseModel):
     to_date: date | None = None      # defaults to from_date for single-day requests
     comp_off_type: str | None = None
     reason: str | None = None
+    #: 11 Dec 2026 — which half of the day, for a half-day request.
+    half_day_part: str | None = None
 
     _period = field_validator("leave_period_type")(
         _one_of(LEAVE_PERIOD_TYPES, "leave_period_type"))
     _comp_off = field_validator("comp_off_type")(_one_of(COMP_OFF_TYPES, "comp_off_type"))
+    _half = field_validator("half_day_part")(_one_of(("First_Half", "Second_Half"), "half_day_part"))
 
 
 class LeaveApplicationUpdate(BaseModel):

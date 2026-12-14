@@ -3052,6 +3052,52 @@ def interview_record_scores(db_target: DbTarget, interview_ids) -> dict[str, dic
     return out
 
 
+def interview_records_by_emails(db_target: DbTarget, emails, limit: int = 200) -> list[dict]:
+    """Interview records whose candidate email is one of ``emails`` (any case),
+    newest first (11 Dec 2026 — an employee's own AI reports).
+
+    Slim: id, name, email, dates, job title, final status and whether a report
+    exists — never the payload. Never raises; a failure is an empty list."""
+    wanted = sorted({str(e).strip().lower() for e in (emails or []) if str(e or "").strip()})
+    if not wanted:
+        return []
+    cols = ("id", "candidate_name", "candidate_email", "created_at_ist", "updated_at_ist",
+            "submitted", "has_report", "job_title", "final_status")
+    try:
+        if _is_postgres(db_target):
+            with _connect_postgres(str(db_target)) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, candidate_name, candidate_email, created_at_ist, updated_at_ist, "
+                        "submitted, has_report, payload->>'job_title', payload->>'final_status' "
+                        "FROM interview_records WHERE lower(trim(candidate_email)) = ANY(%s) "
+                        "ORDER BY created_at_ist DESC NULLS LAST LIMIT %s",
+                        (wanted, int(limit)),
+                    )
+                    rows = cur.fetchall()
+        else:
+            placeholders = ",".join("?" for _ in wanted)
+            with _connect_sqlite(Path(db_target)) as conn:
+                rows = conn.execute(
+                    "SELECT id, candidate_name, candidate_email, created_at_ist, updated_at_ist, "
+                    "submitted, has_report, json_extract(payload, '$.job_title'), "
+                    "json_extract(payload, '$.final_status') "
+                    f"FROM interview_records WHERE lower(trim(candidate_email)) IN ({placeholders}) "
+                    "ORDER BY created_at_ist DESC LIMIT ?",
+                    [*wanted, int(limit)],
+                ).fetchall()
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        d = dict(zip(cols, r))
+        d["id"] = str(d["id"]).strip()
+        d["submitted"] = bool(d["submitted"])
+        d["has_report"] = bool(d["has_report"])
+        out.append(d)
+    return out
+
+
 # --- interview recovery (7 Oct 2026) ------------------------------------------
 # The worker in main.py used to `SELECT *` the 100 oldest rows every minute and
 # decide in Python; with the JSON columns that was ~3.7 MB per pass per worker
