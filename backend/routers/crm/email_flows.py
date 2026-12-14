@@ -973,22 +973,80 @@ def reset_email_flow(event: str, db: Session = Depends(get_crm_db),
 def set_email_pause(user_id: int, body: PauseIn,
                     db: Session = Depends(get_crm_db),
                     user: CurrentUser = Depends(admin_only)):
-    """Pause / resume application email for one user (leavers, long absences).
+    """Pause / resume application email for one user (leavers, long absences,
+    test accounts).
 
     Deliberately separate from deactivation: pausing keeps their login and
-    history intact while making sure nothing is sent to a dead mailbox.
+    history intact while making sure nothing is sent to their mailbox. Since
+    14 Dec 2026 the stop is by ADDRESS too (services/email_block.py), so no
+    mail at all reaches them — notifications, candidate mail, invites, resets.
     """
-    pref = db.get(UserNotifyPref, user_id)
-    if pref is None:
-        pref = UserNotifyPref(user_id=user_id)
-        db.add(pref)
-    pref.email_paused = body.paused
-    pref.updated_by = user.id
+    _set_stopped(db, [user_id], body.paused, user)
     db.commit()
     return envelope(
-        data={"user_id": user_id, "email_paused": pref.email_paused},
-        message="Email paused for this user" if body.paused else "Email resumed for this user",
+        data={"user_id": user_id, "email_paused": body.paused},
+        message="Emails stopped for this login" if body.paused else "Emails turned back on for this login",
     )
+
+
+def _set_stopped(db: Session, user_ids: list[int], paused: bool, actor) -> list[int]:
+    """Flip the flag for each id; audit only real changes. Returns the changed ids."""
+    from services import access_audit
+    from services.email_block import invalidate
+    changed: list[int] = []
+    for uid in dict.fromkeys(int(i) for i in user_ids):
+        pref = db.get(UserNotifyPref, uid)
+        if pref is None:
+            pref = UserNotifyPref(user_id=uid, email_paused=False)
+            db.add(pref)
+        if bool(pref.email_paused) == paused:
+            continue
+        pref.email_paused = paused
+        pref.updated_by = getattr(actor, "id", None)
+        changed.append(uid)
+        access_audit.record(db, actor=actor, target_user_id=uid,
+                            action="user.email_stopped" if paused else "user.email_resumed",
+                            summary="All emails to this login stopped" if paused
+                            else "Emails to this login turned back on", commit=False)
+    db.flush()
+    invalidate()
+    return changed
+
+
+class EmailStopIn(BaseModel):
+    user_ids: list[int] = Field(min_length=1, max_length=500)
+    paused: bool
+
+
+@router.get("/email-stops")
+def list_email_stops(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(admin_only)):
+    """14 Dec 2026 — every login with whether its email is stopped, for the
+    "Stop emails" dialog (Access Control ▸ Users). Test-looking logins flagged."""
+    import sqlalchemy as sa
+    from services.email_block import looks_like_test
+    paused = paused_user_ids(db)
+    rows = db.execute(sa.text(
+        "SELECT id, full_name, email, username, COALESCE(is_active, TRUE) FROM registration_data ORDER BY id"
+    )).all()
+    out = [{"id": r[0], "name": (r[1] or r[3] or f"User #{r[0]}"), "email": r[2] or "", "username": r[3] or "",
+            "active": bool(r[4]), "stopped": r[0] in paused,
+            "looks_test": looks_like_test(r[1], r[2], r[3])} for r in rows]
+    out.sort(key=lambda x: (not x["stopped"], not x["looks_test"], x["name"].lower()))
+    return envelope(data=out, meta={"stopped": sum(1 for x in out if x["stopped"]),
+                                    "looks_test": sum(1 for x in out if x["looks_test"]),
+                                    "total": len(out)})
+
+
+@router.post("/email-stops")
+def set_email_stops(body: EmailStopIn, db: Session = Depends(get_crm_db),
+                    user: CurrentUser = Depends(admin_only)):
+    """Stop / turn back on email for several logins at once."""
+    changed = _set_stopped(db, body.user_ids, body.paused, user)
+    db.commit()
+    n = len(changed)
+    word = "stopped" if body.paused else "turned back on"
+    return envelope(data={"changed": changed, "paused": body.paused},
+                    message=f"Emails {word} for {n} login{'s' if n != 1 else ''}" if n else "Nothing changed")
 
 
 # ------------------------------------------------------------ daily scheduler

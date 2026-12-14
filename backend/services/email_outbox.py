@@ -267,6 +267,11 @@ def queue_email(
             return None
         if not (notifications_enabled(db) and event_enabled(db, event)):
             return None
+        # 14 Dec 2026: Admin stopped all email to this login (Users ▸ Emails).
+        from services.email_block import is_blocked
+        if is_blocked(to_email, db):
+            logger.info("email_outbox: %s is a stopped login — %r not queued", to_email, event)
+            return None
 
         if actor is None:
             from services.actor_context import current_actor
@@ -544,6 +549,12 @@ def drain_once(limit: int = 25) -> dict:
             if not master_on or not event_enabled(session, row.event):
                 row.status = EmailStatus.SKIPPED
                 row.last_error = "suppressed by configuration"
+                summary["skipped"] += 1
+                continue
+            from services.email_block import is_blocked
+            if is_blocked(row.to_email, session):
+                row.status = EmailStatus.SKIPPED
+                row.last_error = "email stopped for this login (Access Control ▸ Users)"
                 summary["skipped"] += 1
                 continue
 

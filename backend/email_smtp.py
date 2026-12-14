@@ -47,6 +47,15 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
     """
     if not smtp_configured():
         return {"ok": False, "error": "SMTP not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD)."}
+    # 14 Dec 2026: Admin stopped all email to this login — the last door every
+    # message passes (outbox worker, password reset, invites, candidate mail).
+    try:
+        from services.email_block import is_blocked
+        if is_blocked(to_address):
+            logger.info("smtp: %s is a stopped login — not sent (%s)", to_address, subject)
+            return {"ok": False, "error": "email stopped for this login", "stopped": True}
+    except Exception:  # noqa: BLE001 — never let the check stop mail
+        logger.debug("smtp: stopped-login check failed", exc_info=True)
 
     host = (os.getenv("SMTP_HOST") or "").strip()
     port = int((os.getenv("SMTP_PORT") or "587").strip() or "587")

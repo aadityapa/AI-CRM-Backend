@@ -342,6 +342,40 @@ def my_team_member(employee_id: int, db: Session = Depends(get_crm_db), user: Cu
     return envelope(data=employee_team.member_detail(db, emp, employee_id))
 
 
+# 14 Dec 2026: a reporting manager sees everything their people see of
+# themselves — AI interview reports (question by question), applications and
+# skill training plans. Same readers as the person's own pages; 404 outside the team.
+@router.get("/team/{employee_id}/interviews")
+def my_team_member_interviews(employee_id: int, db: Session = Depends(get_crm_db),
+                              user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    member = employee_team.member(db, _me(db, user), employee_id)
+    return envelope(data=portal.interviews(db, member, login_email=employee_team.login_email(db, member)))
+
+
+@router.get("/team/{employee_id}/interviews/{kind}/{item_id}")
+def my_team_member_interview_report(employee_id: int, kind: str, item_id: str,
+                                    db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    member = employee_team.member(db, _me(db, user), employee_id)
+    return envelope(data=portal.interview_report(db, member, kind, item_id,
+                                                 login_email=employee_team.login_email(db, member)))
+
+
+@router.get("/team/{employee_id}/applications")
+def my_team_member_applications(employee_id: int, db: Session = Depends(get_crm_db),
+                                user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    return envelope(data=portal.applications(db, employee_team.member(db, _me(db, user), employee_id)))
+
+
+@router.get("/team/{employee_id}/training")
+def my_team_member_training(employee_id: int, db: Session = Depends(get_crm_db),
+                            user: CurrentUser = Depends(READ)):
+    from services import employee_team
+    return envelope(data=portal.training(db, employee_team.member(db, _me(db, user), employee_id)))
+
+
 @router.get("/team/{employee_id}/resume")
 def my_team_member_resume(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(READ)):
     from services import employee_team

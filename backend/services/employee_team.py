@@ -160,6 +160,23 @@ def member(db: Session, manager: Employee, employee_id: int) -> Employee:
     return desk._employee(db, employee_id)
 
 
+def login_email(db: Session, emp: Employee) -> str | None:
+    """The report's own login mailbox (their Employees record → registration_data),
+    so their reports are found by the same emails as on their own My AI reports
+    page. Never raises."""
+    if not getattr(emp, "user_id", None):
+        return None
+    try:
+        import sqlalchemy as sa
+        with db.begin_nested():
+            row = db.execute(sa.text("SELECT email FROM registration_data WHERE id = :i"),
+                             {"i": emp.user_id}).first()
+        return (row[0] or None) if row else None
+    except Exception:  # noqa: BLE001
+        log.warning("my team: login email lookup failed for employee %s", emp.id, exc_info=True)
+        return None
+
+
 def member_detail(db: Session, manager: Employee, employee_id: int) -> dict:
     """The Bench person page's data for one report, money stripped, plus the
     person's own history entries and a 7-day log grid."""
