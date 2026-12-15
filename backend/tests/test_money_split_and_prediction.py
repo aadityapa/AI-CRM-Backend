@@ -184,3 +184,26 @@ def test_people_cost_switch_hides_every_cost_alert_and_is_in_the_payload(ledger,
 def test_people_cost_is_hidden_by_default():
     from services.org_settings import KEYS
     assert KEYS["finance.track_people_cost"][1] == "false"
+
+
+# --------------------------------------------------------------------------- Due after customer approval
+
+
+def test_an_invoice_reaches_due_only_after_customer_approval_15_dec():
+    """15 Dec 2026 (user rule): a generated tax invoice counts in Revenue at once but
+    in Due only after Sales confirms the customer approved it; until then the money
+    is reported as awaiting approval. Money already in counts as approved."""
+    inv = {"sub_total": 100000, "grand_total": 118000, "balance": 118000, "status": "",
+           "customer_approved": False}
+    r = money_split.invoice_money(inv, 0.0, None, 0.10)
+    assert r["revenue_ex"] == 100000 and r["revenue_inc"] == 118000
+    assert r["total_due"] == r["due_bank"] == r["due_tds"] == r["due_ex"] == 0
+    assert r["awaiting_approval"] == 118000 and r["awaiting_approval_ex"] == 100000
+    assert r["received_ex"] == 0
+
+    approved = money_split.invoice_money({**inv, "customer_approved": True}, 0.0, None, 0.10)
+    assert approved["total_due"] == 118000 and approved["awaiting_approval"] == 0
+    assert money_split.invoice_money({k: v for k, v in inv.items() if k != "customer_approved"},
+                                     0.0, None, 0.10)["total_due"] == 118000
+    paid_early = money_split.invoice_money({**inv, "balance": 18000}, 100000.0, None, 0.10)
+    assert paid_early["total_due"] == 18000 and paid_early["awaiting_approval"] == 0

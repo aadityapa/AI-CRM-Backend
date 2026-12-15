@@ -527,3 +527,34 @@ def test_the_people_tab_carries_internal_vs_external_placements_without_money():
     assert out["by_customer"] == [{"customer": "V", "internal": 1}]
     assert out["rows"] == [{"employee": "A", "kind": "internal"}]
     assert "revenue" not in out["rules"]
+
+
+def test_customer_tab_follows_the_customer_ledger_15_dec(book):
+    """15 Dec 2026 (user report): the Customer Ledger was right, the Dashboard's
+    customer-wise figures were not. The Customer tab now counts by the INVOICE
+    date and reports an invoice under the PO's customer — Outstanding included."""
+    from models import Timesheet, TimesheetStatus
+    db = book
+    harman = db.query(Customer).filter_by(name="HARMAN").one()
+    aptiv = db.query(Customer).filter_by(name="APTIV").one()
+    info = db.query(Project).filter_by(name="Infotainment").one()
+    # March 2026 work, invoiced on 10 April 2026: the ledger's FY 2026-27, not the work month's.
+    ts = Timesheet(project_id=info.id, employee_id=db.query(Employee).filter_by(employee_code="K001").one().id,
+                   month=3, year=2026, status=TimesheetStatus.APPROVED)
+    db.add(ts); db.flush()
+    _invoice(db, info, "INV-MAR", date(2026, 4, 10), 50_000, 9_000, timesheet=ts, due=date(2026, 5, 10))
+    # An Infotainment invoice drawn on APTIV's PO is APTIV's (PO's customer, else the project's).
+    po = PurchaseOrder(po_number="PO-AP", customer_id=aptiv.id, total_value=500_000,
+                       consumed_value=0, balance_value=500_000, status=POStatus.ACTIVE)
+    db.add(po); db.flush()
+    inv = _invoice(db, info, "INV-PO", date(2026, 7, 1), 40_000, 7_200, due=date(2026, 7, 31))
+    inv.po_id = po.id
+    db.commit()
+
+    r = _tab(db, "customer")["data"]
+    by = {c["customer"]: c for c in r["customers"]}
+    assert by["HARMAN"]["billed"] == 360_000 + 50_000, "counted by invoice date, like the ledger"
+    assert by["APTIV"]["billed"] == 100_000 + 40_000, "the PO's customer, not the project's"
+    assert by["APTIV"]["outstanding"] == 118_000 + 47_200, "Outstanding uses the same customer rule"
+    assert by["HARMAN"]["outstanding"] == 136_000 + 59_000
+    assert harman.id == by["HARMAN"]["customer_id"]

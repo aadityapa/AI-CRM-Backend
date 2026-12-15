@@ -349,6 +349,8 @@ def ceo_drilldown(
     project_id: int | None = Query(None),
     branch_id: int | None = Query(None, ge=0),
     scope: str | None = Query(None, description="the chip the page opens on (e.g. overdue, bench)"),
+    basis: str | None = Query(None, pattern="^(work|invoice)$",
+                              description="invoice = count by invoice date (the Customer tab / ledger rule)"),
     db: Session = Depends(get_crm_db),
     user: CurrentUser = Depends(role_required("Finance", "Sales", "Sales_Head")),
 ):
@@ -363,7 +365,8 @@ def ceo_drilldown(
         raise HTTPException(status_code=403, detail="Only the CEO / Admin can open this page")
     try:
         return envelope(drilldown(db, key, month, period, customer_id=customer_id,
-                                  project_id=project_id, scope=scope, branch_id=branch_id))
+                                  project_id=project_id, scope=scope, branch_id=branch_id,
+                                  basis=basis))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

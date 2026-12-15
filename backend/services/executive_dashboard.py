@@ -146,11 +146,19 @@ def _cost_in(row: dict, window, today: date | None = None) -> float:
 
 def _open_balances(db: Session, up_to: date, today: date) -> list[dict]:
     """Every open Tax invoice up to `up_to`, with its customer / project ids and
-    whether it is past due today (the ageing rule: due_date, else +30 days)."""
+    whether it is past due today (the ageing rule: due_date, else +30 days).
+
+    15 Dec 2026: the customer is the PO's, else the project's (the Customer
+    Ledger's rule, `INVOICE_CUSTOMER_ID`) and an invoice with no project is kept —
+    this read used the project's customer alone and dropped project-less
+    invoices, so the Customer tab's Outstanding / Overdue disagreed with the ledger."""
+    from services.revenue_report import INVOICE_CUSTOMER_ID
     rows = db.execute(
         select(_x(Invoice.balance_amount), Invoice.invoice_date, Invoice.due_date,
-               Project.customer_id, Invoice.project_id)
-        .join(Project, Project.id == Invoice.project_id)
+               INVOICE_CUSTOMER_ID, Invoice.project_id)
+        .select_from(Invoice)
+        .outerjoin(Project, Project.id == Invoice.project_id)
+        .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
         .where(Invoice.payment_status != PaymentStatus.PAID, Invoice.balance_amount > 0,
                Invoice.invoice_date <= up_to, Invoice.kind != InvoiceKind.PROFORMA.value)
     ).all()
@@ -470,14 +478,15 @@ def _tds_summary(db: Session, period: Period, today: date,
     billed rule), certificates received in the period (Form 16A, by payment
     date), and what is still pending from clients TODAY, oldest first."""
     from models import Customer, TdsPayment, TdsRecord
-    from services.revenue_report import _invoice_filters
+    from services.revenue_report import INVOICE_CUSTOMER_ID, _invoice_filters
 
     base = (select(TdsRecord.id, TdsRecord.tds_amount, TdsRecord.tds_paid, TdsRecord.tds_balance,
-                   Invoice.invoice_date, Invoice.invoice_number, Invoice.id, Project.customer_id,
+                   Invoice.invoice_date, Invoice.invoice_number, Invoice.id, INVOICE_CUSTOMER_ID,
                    Customer.name, TdsRecord.created_at)
             .join(Invoice, Invoice.id == TdsRecord.invoice_id)
-            .join(Project, Project.id == Invoice.project_id)
-            .join(Customer, Customer.id == Project.customer_id)
+            .outerjoin(Project, Project.id == Invoice.project_id)
+            .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
+            .join(Customer, Customer.id == INVOICE_CUSTOMER_ID)
             .where(*_invoice_filters(customer_id, project_id)))
     rows = db.execute(base).all()
     in_period = [r for r in rows if r[4] and period.start <= r[4] <= period.end]
@@ -485,7 +494,8 @@ def _tds_summary(db: Session, period: Period, today: date,
     rq = (select(TdsPayment.amount, TdsPayment.payment_date)
           .join(TdsRecord, TdsRecord.id == TdsPayment.tds_record_id)
           .join(Invoice, Invoice.id == TdsRecord.invoice_id)
-          .join(Project, Project.id == Invoice.project_id)
+          .outerjoin(Project, Project.id == Invoice.project_id)
+          .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
           .where(TdsPayment.payment_date >= period.start, TdsPayment.payment_date <= period.end,
                  *_invoice_filters(customer_id, project_id)))
     received_rows = db.execute(rq).all()
@@ -522,11 +532,20 @@ def _customer(db: Session, period: Period, today: date) -> dict:
     """Customer → project → employee. Revenue is Tax invoices by `invoice_date`
     (sub_total, excl. GST); an invoice reaches an EMPLOYEE only through its
     timesheet, so a manually raised invoice stays at the project as
-    `unlinked_billed` and is never dropped. Cost is CTC / 12 × months × overlap."""
+    `unlinked_billed` and is never dropped. Cost is CTC / 12 × months × overlap.
+
+    15 Dec 2026 (user report: "the Customer Ledger is right, the Dashboard
+    customer-wise is wrong"): every customer figure follows the Customer
+    Ledger's rule — the INVOICE date (not the work month), the PO's customer
+    else the project's, invoices with no project kept (counted at the customer,
+    `no_project_billed`). Billed = the ledger's Basic, Collected = its Received
+    (cash), Outstanding = its closing balance (every invoice dated up to the
+    period end, open today). Dollar invoices are in ₹ at their rate here."""
     previous = period.previous
-    invoices = _invoices_in_window(db, period.start, period.end)
-    prev_invoices = _invoices_in_window(db, previous.start, previous.end)
-    payments = _payments_in_window(db, period.start, period.end)
+    ledger = {"basis": "invoice", "with_projectless": True}
+    invoices = _invoices_in_window(db, period.start, period.end, **ledger)
+    prev_invoices = _invoices_in_window(db, previous.start, previous.end, **ledger)
+    payments = _payments_in_window(db, period.start, period.end, **ledger)
     balances = _open_balances(db, period.end, today)
     assignments = _deployed_rows(db)
     deployed = [r for r in assignments if _overlaps(r, period)]
@@ -553,12 +572,18 @@ def _customer(db: Session, period: Period, today: date) -> dict:
     emp_invoices: dict[tuple[int, int], int] = defaultdict(int)
     names: dict[int, str] = {}
     proj_names: dict[int, tuple[str, int]] = {}
+    cust_no_project: dict[int, float] = defaultdict(float)
     for i in invoices:
         cid, pid = i["customer_id"], i["project_id"]
         names[cid] = i["customer"]
-        proj_names[pid] = (i["project"], cid)
         cust_billed[cid] += i["sub_total"]
         cust_invoices[cid] += 1
+        if pid is None:
+            # Raised with no project (a PO / SOW invoice): the customer's money,
+            # never a project row.
+            cust_no_project[cid] += i["sub_total"]
+            continue
+        proj_names[pid] = (i["project"], cid)
         proj_billed[pid] += i["sub_total"]
         proj_invoices[pid] += 1
         if i["employee_id"]:
@@ -657,6 +682,7 @@ def _customer(db: Session, period: Period, today: date) -> dict:
             "collected": round(cust_collected.get(cid, 0.0), 2),
             "outstanding": round(cust_out.get(cid, 0.0), 2),
             "overdue": round(cust_overdue.get(cid, 0.0), 2),
+            "no_project_billed": round(cust_no_project.get(cid, 0.0), 2),
             "cost": round(cost, 2), "margin": round(billed - cost, 2),
             "margin_pct": _pct(billed - cost, billed),
             "heads": len(c_rows),

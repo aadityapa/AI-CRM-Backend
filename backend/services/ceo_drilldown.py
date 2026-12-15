@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session, load_only
 
 from models import (
     Customer, CustomerBranch, CustomerReceipt, Invoice, InvoicePayment, POStatus,
-    PaymentStatus, Project, PurchaseOrder, TdsRecord, Timesheet,
+    PaymentStatus, Project, PurchaseOrder, TdsRecord, Timesheet, TimesheetStatus,
 )
 from models.finance import InvoiceKind
 from services import billing_rules
@@ -50,7 +50,7 @@ from services.invoice_facets import invoice_facets
 from services.revenue_report import (
     TARGET_MONTH_KEY, TARGET_MONTH_PREFIX, Month, Period, _deployed_rows, _monthly_rate,
     _setting_number, project_clause, project_in, receipt_branch_scope, revenue_report, scope_projects,
-    INVOICE_CUSTOMER_ID, work_date, work_window_clause,
+    INVOICE_CUSTOMER_ID, _basis_clause, work_date,
 )
 
 logger = logging.getLogger("karnex.crm.ceo_drilldown")
@@ -301,6 +301,7 @@ def load_invoices(db: Session, where: list, today: date, customer_id=None, proje
             "late_bucket": late_bucket(late, balance > 0),
             "stage": stage, "stage_label": billing_rules.STAGE_LABELS.get(stage, stage),
             "segment": stage,
+            "customer_approved": inv.customer_approved_at is not None,
         })
     out.sort(key=lambda r: (r["_date"] or date.min, r["id"]), reverse=True)
     return out
@@ -380,7 +381,8 @@ def with_money_split(db: Session, rows: list[dict]) -> dict:
     gst_cash = money_split.gst_cash_by_invoice(db, [r["id"] for r in rows])
     for r in rows:
         inv = {"sub_total": r["sub_total"], "grand_total": r["grand_total"], "balance": r["balance"],
-               "status": "Paid" if r["stage"] == "paid" else ""}
+               "status": "Paid" if r["stage"] == "paid" else "",
+               "customer_approved": r.get("customer_approved")}
         r.update({k: round(v, 2) for k, v in money_split.invoice_money(inv, r["paid"], tds.get(r["id"]), rate,
                                                                            gst_cash.get(r["id"])).items()})
         # 20 Nov 2026 — the before-GST split follows the dashboard's own rule.
@@ -493,14 +495,21 @@ def _compact(v: float) -> str:
     return f"₹{round(v):,}"
 
 
-def m_billed(db, period: Period, today: date, customer_id=None, project_id=None, scope=None) -> dict:
+def m_billed(db, period: Period, today: date, customer_id=None, project_id=None, scope=None,
+             basis: str = "work") -> dict:
     """7 Nov 2026 (CEO ask) — the Billed page reads in the dashboard's ten money words:
     every invoice carries Revenue (Ex. / Inc Tax) · Receivable / Received / Due — Bank and
     TDS · Total Due (`with_money_split`, the dashboard's own rule), and the first chart is
     the dashboard's "How the year unfolded" (`kind: money`), so the ticks the CEO chose
     there open here unchanged."""
-    rows = load_invoices(db, [work_window_clause(period.start, period.end)],
+    rows = load_invoices(db, [_basis_clause(period.start, period.end, basis)],
                          today, customer_id, project_id)
+    if basis == "invoice":
+        # 15 Dec 2026 — opened from the Customer tab: counted by the invoice date
+        # (the Customer Ledger's rule), so a month here is the printed month.
+        for r in rows:
+            r["_date"] = date.fromisoformat(r["invoice_date"]) if r.get("invoice_date") else None
+        rows.sort(key=lambda r: (r["_date"] or date.min, r["id"]), reverse=True)
     for r in rows:
         late = r["days_late"] > 0
         r["overdue_amount"] = r["balance"] if late else 0.0
@@ -527,16 +536,10 @@ def m_billed(db, period: Period, today: date, customer_id=None, project_id=None,
     count = lambda k: sum(1 for r in rows if float(r.get(k) or 0) > 0)  # noqa: E731
     stage_defs = [(k, billing_rules.STAGE_LABELS[k], STAGE_TONE[k]) for k in _LIVE_STAGES]
 
-    monthly = _month_sums(rows, period, "_date", list(MONEY_KEYS) + ["expected_tds"], today)
-    for m in monthly:
-        m["invoices"] = sum(1 for r in rows if _month_key(r["_date"]) == m["key"])
-    monthly = _with_predicted(db, monthly, period, today, customer_id, project_id)
-    for m in monthly:
-        m.setdefault("invoices", 0)
-    mix = [{"label": billing_rules.STAGE_LABELS[k], "key": k,
-            "revenue_inc": round(sum(r["revenue_inc"] for r in rows if r["stage"] == k), 2),
-            "received": round(sum(r["received_bank"] + r["received_tds"] for r in rows if r["stage"] == k), 2),
-            "total_due": round(sum(r["total_due"] for r in rows if r["stage"] == k), 2)} for k in _LIVE_STAGES]
+    if scope == "received":
+        return _received_page(db, period, rows, money, customer_id, project_id)
+    if scope == "due":
+        return _due_page(db, period, rows, money, customer_id, project_id)
     pct_of = lambda part, whole: f"{_pct(part, whole) or 0:.0f}%"  # noqa: E731
     word = "year" if period.kind == "fy" else "period"
     return {
@@ -573,20 +576,8 @@ def m_billed(db, period: Period, today: date, customer_id=None, project_id=None,
             kpi("paid", "Fully paid", paid_n, "int", "success", f"of {len(rows)} invoices",
                 go={"segments": ["paid"]}),
         ],
-        "charts": [
-            {**chart("money_monthly", f"How the {word} unfolded", monthly,
-                     [series(k, label, tone) for k, label, tone in MONEY_SERIES],
-                     subtitle="Every figure by the invoice's work month · Bank = cash, TDS = what the customer withholds · "
-                              "Predicted = the deployed team × the rate in force that month"),
-             "kind": "money"},
-            chart("customers", "Who we billed",
-                  _by_customer(rows, ["revenue_ex", "received_bank", "received_tds", "total_due"], "revenue_ex"),
-                  [series("revenue_ex", "Revenue (Ex. Tax)", "brand"), series("received_bank", "Received Bank", "success"),
-                   series("received_tds", "Received TDS", "info"), series("total_due", "Total Due", "danger")]),
-            chart("stages", "By where each invoice stands", mix,
-                  [series("revenue_inc", "Revenue (Inc Tax)", "brand"), series("received", "Received (Bank + TDS)", "success"),
-                   series("total_due", "Total Due", "danger")]),
-        ],
+        # 15 Dec 2026 (user ask): no charts — the tiles and the invoices behind them.
+        "charts": [],
         "segments": segments(rows, stage_defs, "revenue_inc"),
         "default_segment": scope if scope in _LIVE_STAGES else None,
         "tables": [table("invoices", "Invoices", BILLED_COLUMNS, _strip(rows))],
@@ -604,10 +595,195 @@ def m_billed(db, period: Period, today: date, customer_id=None, project_id=None,
                   "(Form 16A). Due = Receivable − Received, for each; Total Due = Due Bank + Due TDS.",
                   "Money is counted against the invoice it was mapped to: a received amount that arrived in June "
                   "and was mapped to an April invoice is April's money. Money still on account is not received yet.",
-                  "Predicted = each deployed person's monthly rate (the rate in force that month) × the part of the "
-                  "month they worked, up to their exit or planned release date.",
                   "Where it stands follows the invoice: awaiting the customer's approval → e-invoice (IRN) → "
                   "unpaid → partly paid → paid."]
+                 + _scope_note(customer_id, project_id),
+    }
+
+
+#: 15 Dec 2026 (user ask: a tile opens the invoices behind it, nothing else) — the
+#: Received (Ex. Tax) tile's page: every invoice of the period that money came in
+#: against, so the "Received (Ex. Tax)" column adds up to the tile.
+RECEIVED_COLUMNS = [
+    col("invoice", "Invoice", link="link"), col("invoice_date", "Invoice date", "date"),
+    col("work_month", "Work month"), col("customer", "Customer", link="customer_link"),
+    col("branch", "Branch", hidden=True), col("project", "Project", link="project_link", hidden=True),
+    col("employee", "Employee", link="employee_link"), col("po_number", "PO", link="po_link", hidden=True),
+    col("revenue_ex", "Revenue (Ex. Tax)", "money"), col("received_ex", "Received (Ex. Tax)", "money"),
+    col("revenue_inc", "Invoice value (Inc Tax)", "money"),
+    col("received_bank", "Received in bank", "money"), col("received_tds", "TDS certificate received", "money"),
+    col("tds", "TDS deducted", "money", hidden=True), col("due_ex", "Still due (Ex. Tax)", "money"),
+    col("stage_label", "Where it stands", "badge"),
+]
+
+#: The Total Due tile's page: every invoice of the period with money still to come.
+DUE_COLUMNS = [
+    col("invoice", "Invoice", link="link"), col("invoice_date", "Invoice date", "date"),
+    col("work_month", "Work month"), col("customer", "Customer", link="customer_link"),
+    col("branch", "Branch", hidden=True), col("project", "Project", link="project_link", hidden=True),
+    col("employee", "Employee", link="employee_link"), col("po_number", "PO", link="po_link", hidden=True),
+    col("revenue_inc", "Invoice value (Inc Tax)", "money"),
+    col("received_bank", "Received in bank", "money"), col("received_tds", "TDS certificate received", "money"),
+    col("due_bank", "Due in bank", "money"), col("due_tds", "TDS certificate due", "money"),
+    col("expected_tds", "of which TDS assumed", "money", hidden=True),
+    col("total_due", "Total Due", "money"), col("due_ex", "Due (Ex. Tax)", "money", hidden=True),
+    col("due_date", "Due date", "date"), col("days_late", "Days late", "days"),
+    col("stage_label", "Where it stands", "badge"),
+]
+
+
+def _sum(rows: list[dict], key: str) -> float:
+    return round(sum(float(r.get(key) or 0) for r in rows), 2)
+
+
+def _received_page(db, period: Period, all_rows: list[dict], money: dict, customer_id, project_id) -> dict:
+    rows = [r for r in all_rows if (float(r.get("received_ex") or 0) > 0
+                                    or float(r.get("received_bank") or 0) > 0 or float(r.get("received_tds") or 0) > 0)]
+    rows.sort(key=lambda r: (-float(r.get("received_ex") or 0), r["id"]))
+    rec_ex, rev_ex = _sum(rows, "received_ex"), _sum(all_rows, "revenue_ex")
+    bank, tds_got, tds_ded = _sum(rows, "received_bank"), _sum(rows, "received_tds"), _sum(rows, "tds")
+    paid_n = sum(1 for r in rows if r["stage"] == "paid")
+    part_n = len(rows) - paid_n
+    for r in rows:
+        r["segment"] = "paid" if r["stage"] == "paid" else "part"
+    return {
+        "title": "Received (Ex. Tax)",
+        "question": f"Every invoice of {period.label} that money came in against — and how much of its value before GST is settled",
+        "kpis": [
+            kpi("received_ex", "Received (Ex. Tax)", rec_ex, tone="success",
+                sub=f"{_pct(rec_ex, rev_ex) or 0:.0f}% of Revenue (Ex. Tax) {_compact(rev_ex)}",
+                go={"segments": [], "sort": "received_ex"}),
+            kpi("received_gst", "Money in (with GST)", round(bank + tds_got, 2), tone="success",
+                sub="cash in bank + TDS certificates received", go={"segments": [], "sort": "received_bank"}),
+            kpi("received_bank", "Received in bank", bank, tone="success",
+                go={"segments": [], "where": "received_bank", "sort": "received_bank"}),
+            kpi("received_tds", "TDS certificates received", tds_got, tone="info",
+                sub=f"of {_compact(tds_ded)} TDS deducted", go={"segments": [], "where": "received_tds", "sort": "received_tds"}),
+            kpi("paid", "Fully paid", paid_n, "int", "success", f"of {len(rows)} invoices", go={"segments": ["paid"]}),
+            kpi("part", "Partly paid", part_n, "int", "warning" if part_n else "success",
+                f"{_compact(_sum([r for r in rows if r['segment'] == 'part'], 'due_ex'))} still due (Ex. Tax)",
+                go={"segments": ["part"]}),
+        ],
+        "charts": [],
+        "segments": segments(rows, [("paid", "Fully paid", "success"), ("part", "Partly paid", "warning")], "received_ex"),
+        "default_segment": None,
+        "tables": [table("invoices", "Invoices money came in against", RECEIVED_COLUMNS, _strip(rows),
+                         subtitle="The Received (Ex. Tax) column adds up to the tile on the Dashboard.")],
+        "related": [{"metric": "billed", "label": "Revenue — every invoice"},
+                    {"metric": "billed", "scope": "due", "label": "Total Due"},
+                    {"metric": "collected", "label": "Payments one by one"}],
+        "notes": ["Invoices of the period (by WORK month — the timesheet's month; a manual invoice uses its invoice date). "
+                  "Tax invoices only.",
+                  "Received (Ex. Tax) = the invoice's value before GST minus what is still due before GST. "
+                  "An invoice that reads Paid counts in full — cash, TDS the customer deducted, or a 'Settle in full' "
+                  "adjustment all settle it.",
+                  "Money in (with GST) counts only cash in the bank and TDS certificates (Form 16A) actually received; "
+                  "TDS deducted but not yet certified is not in it.",
+                  "Money still on account in Received Amount is not received against any invoice until Finance maps it."]
+                 + _scope_note(customer_id, project_id),
+    }
+
+
+def _on_account_rows(db: Session, customer_id=None, project_id=None, start: date | None = None,
+                     end: date | None = None) -> list[dict]:
+    """Receipts with money not yet mapped to any invoice (the earlier-year part of a
+    receipt is never on account). `start` / `end` bound the day it arrived; none = today's backlog."""
+    rq = (select(CustomerReceipt.id, CustomerReceipt.received_date, CustomerReceipt.amount,
+                 CustomerReceipt.unallocated_amount, CustomerReceipt.payment_mode,
+                 CustomerReceipt.reference_number, Customer.id, Customer.name, CustomerBranch.branch_name)
+          .join(Customer, Customer.id == CustomerReceipt.customer_id)
+          .outerjoin(CustomerBranch, CustomerBranch.id == CustomerReceipt.branch_id)
+          .where(CustomerReceipt.unallocated_amount > 0))
+    if start:
+        rq = rq.where(CustomerReceipt.received_date >= start)
+    if end:
+        rq = rq.where(CustomerReceipt.received_date <= end)
+    if customer_id:
+        rq = rq.where(CustomerReceipt.customer_id == customer_id)
+    rbranch = receipt_branch_scope(project_id)
+    if project_id and rbranch is None:
+        return []          # a project names no receipt
+    if rbranch is not None:
+        rq = rq.where(CustomerReceipt.branch_id.is_(None) if rbranch == 0 else CustomerReceipt.branch_id == rbranch)
+    return [{
+        "id": rid, "received_date": _iso(d), "_date": d, "amount": _r(a), "on_account": _r(u), "mode": m or "—",
+        "reference": ref, "customer": cn, "customer_id": cid, "customer_link": f"customers/{cid}", "branch": bn,
+        "link": f"received-amounts?receipt={rid}",
+    } for rid, d, a, u, m, ref, cid, cn, bn in db.execute(rq.order_by(CustomerReceipt.received_date.desc())).all()]
+
+
+ON_ACCOUNT_COLUMNS = [
+    col("received_date", "Received", "date"), col("customer", "Customer", link="customer_link"),
+    col("branch", "Branch"), col("amount", "Amount", "money"),
+    col("on_account", "Not on an invoice", "money"), col("mode", "Mode"),
+    col("reference", "Reference", link="link"),
+]
+
+
+def _due_page(db, period: Period, all_rows: list[dict], money: dict, customer_id, project_id) -> dict:
+    rows = [r for r in all_rows if float(r.get("total_due") or 0) > 0.005]
+    rows.sort(key=lambda r: (-r["days_late"], -float(r.get("total_due") or 0)))
+    total, bank, tds = _sum(rows, "total_due"), _sum(rows, "due_bank"), _sum(rows, "due_tds")
+    expected, due_ex = _sum(rows, "expected_tds"), _sum(rows, "due_ex")
+    late_rows = [r for r in rows if r["days_late"] > 0]
+    late = _sum(late_rows, "total_due")
+    for r in rows:
+        r["segment"] = r["late_bucket"] or "not_due"
+    try:
+        with db.begin_nested():
+            on_account = _on_account_rows(db, customer_id, project_id)
+    except Exception:  # noqa: BLE001 — the receipts list is extra; the invoices must still list
+        logger.warning("on-account receipts for the Total Due page failed", exc_info=True)
+        on_account = []
+    unmapped = _sum(on_account, "on_account")
+    rate = money.get("tds_rate_pct", 10)
+    # 15 Dec 2026: invoices the customer has not approved yet are not Due — shown beside it.
+    waiting = [r for r in all_rows if float(r.get("awaiting_approval") or 0) > 0.005]
+    waiting_amt = _sum(waiting, "awaiting_approval")
+    return {
+        "title": "Total Due",
+        "question": f"Every invoice of {period.label} with money still to come — cash in the bank and TDS certificates",
+        "kpis": [
+            kpi("total_due", "Total Due", total, tone="danger" if total else "success",
+                sub=f"{len(rows)} invoices · {len({r['customer_id'] for r in rows})} customers",
+                go={"segments": [], "sort": "total_due"}),
+            kpi("due_bank", "Due in bank", bank, tone="warning" if bank else "success",
+                sub="cash still to come", go={"segments": [], "where": "due_bank", "sort": "due_bank"}),
+            kpi("due_tds", "TDS certificates due", tds, tone="warning" if tds else "success",
+                sub=(f"{_compact(expected)} assumed at {rate:g}% — no TDS booked yet" if expected else "TDS booked, Form 16A pending"),
+                go={"segments": [], "where": "due_tds", "sort": "due_tds"}),
+            kpi("due_ex", "Due (Ex. Tax)", due_ex, tone="warning" if due_ex else "success",
+                sub="the same, before GST", go={"segments": [], "where": "due_ex", "sort": "due_ex"}),
+            kpi("late", "Past the due date", late, tone="danger" if late else "success",
+                sub=f"{len(late_rows)} invoices", go={"segments": [k for k, _l, _t in LATE_BUCKETS if k != "not_due"],
+                                                       "sort": "days_late"}),
+            kpi("unmapped", "Received, not mapped", unmapped, tone="warning" if unmapped else "neutral",
+                sub=f"really owed ≈ {_compact(max(0.0, total - unmapped))}" if unmapped else "nothing waiting in Received Amount"),
+            kpi("awaiting_approval", "Awaiting customer approval", waiting_amt, tone="neutral",
+                sub=(f"{len(waiting)} invoices — not in Total Due until Sales confirms" if waiting
+                     else "every invoice is approved by the customer")),
+        ],
+        "charts": [],
+        "segments": segments(rows, LATE_BUCKETS, "total_due"),
+        "default_segment": None,
+        "tables": [
+            table("invoices", "Invoices with money still to come", DUE_COLUMNS, _strip(rows),
+                  subtitle="The Total Due column adds up to the tile on the Dashboard."),
+            table("on_account", "Received but not yet mapped to an invoice", ON_ACCOUNT_COLUMNS, _strip(on_account),
+                  subtitle="Map these in Received Amount — until then the invoices above still read as due."),
+        ],
+        "related": [{"metric": "billed", "label": "Revenue — every invoice"},
+                    {"metric": "billed", "scope": "received", "label": "Received (Ex. Tax)"},
+                    {"metric": "overdue", "label": "Overdue — every year"}],
+        "notes": ["Invoices of the period (by WORK month). Tax invoices only.",
+                  "An invoice counts in Total Due only once Sales has confirmed the customer approved it "
+                  "(or money is already in) — until then it is listed under Awaiting customer approval.",
+                  "Total Due = Due in bank + TDS certificates due. Due in bank = invoice value − TDS − cash received. "
+                  "TDS certificates due = TDS − Form 16A received.",
+                  f"An open invoice with no TDS booked is assumed to carry TDS at {rate:g}% of its value before GST "
+                  "(Settings ▸ Finance ▸ TDS rate). Book the real TDS on the invoice to replace the assumption.",
+                  "Overdue on the Dashboard is a different list: every open invoice of ANY year past its due date, "
+                  "counted on the open balance (TDS already deducted is not in it)."]
                  + _scope_note(customer_id, project_id),
     }
 
@@ -615,7 +791,8 @@ def m_billed(db, period: Period, today: date, customer_id=None, project_id=None,
 # --------------------------------------------------------------------------- finance: collected
 
 
-def m_collected(db, period: Period, today: date, customer_id=None, project_id=None, scope=None) -> dict:
+def m_collected(db, period: Period, today: date, customer_id=None, project_id=None, scope=None,
+                basis: str = "work") -> dict:
     """2 Nov 2026 (user rule): money counts in the month it BELONGS to — a payment
     mapped to an invoice in the month of that invoice's date, money still on
     account in the month it arrived. The same rule as the dashboard tile
@@ -631,7 +808,7 @@ def m_collected(db, period: Period, today: date, customer_id=None, project_id=No
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
         .join(Customer, Customer.id == INVOICE_CUSTOMER_ID)
         .outerjoin(Timesheet, Timesheet.id == Invoice.timesheet_id)
-        .where(work_window_clause(period.start, period.end),
+        .where(_basis_clause(period.start, period.end, basis),
                *_invoice_scope(customer_id, project_id))
     ).all()
     rows = []
@@ -639,7 +816,7 @@ def m_collected(db, period: Period, today: date, customer_id=None, project_id=No
          po_number, ts_year, ts_month) in pay:
         due = billing_rules.effective_due(idue, idate)
         late_by = (pdate - due).days if (pdate and due) else 0
-        counted = work_date(ts_year, ts_month, idate or pdate)
+        counted = (idate or pdate) if basis == "invoice" else work_date(ts_year, ts_month, idate or pdate)
         rows.append({
             "id": pid, "payment_date": _iso(pdate), "_date": counted,
             "counted_in": counted.strftime("%b %Y") if counted else None,
@@ -673,33 +850,12 @@ def m_collected(db, period: Period, today: date, customer_id=None, project_id=No
 
     # Money in the bank that is not on an invoice yet (receipts on account) —
     # it counts in the month it ARRIVED until it is mapped.
-    rq = (select(CustomerReceipt.id, CustomerReceipt.received_date, CustomerReceipt.amount,
-                 CustomerReceipt.unallocated_amount, CustomerReceipt.payment_mode,
-                 CustomerReceipt.reference_number, Customer.id, Customer.name, CustomerBranch.branch_name)
-          .join(Customer, Customer.id == CustomerReceipt.customer_id)
-          .outerjoin(CustomerBranch, CustomerBranch.id == CustomerReceipt.branch_id)
-          .where(CustomerReceipt.unallocated_amount > 0, CustomerReceipt.received_date >= period.start,
-                 CustomerReceipt.received_date <= period.end))
-    if customer_id:
-        rq = rq.where(CustomerReceipt.customer_id == customer_id)
-    rbranch = receipt_branch_scope(project_id)
-    if rbranch is not None:
-        rq = rq.where(CustomerReceipt.branch_id.is_(None) if rbranch == 0 else CustomerReceipt.branch_id == rbranch)
-    on_account = [{
-        "id": rid, "received_date": _iso(d), "_date": d, "amount": _r(a), "on_account": _r(u), "mode": m or "—",
-        "reference": ref, "customer": cn, "customer_id": cid, "customer_link": f"customers/{cid}", "branch": bn,
-        "link": f"received-amounts?receipt={rid}",
-    } for rid, d, a, u, m, ref, cid, cn, bn in db.execute(rq.order_by(CustomerReceipt.received_date.desc())).all()] \
-        if not project_id or rbranch is not None else []
+    on_account = _on_account_rows(db, customer_id, project_id, period.start, period.end)
     on_account_total = sum(r["on_account"] for r in on_account)
     # 5 Nov 2026 (user rule): money on account stays in Received Amount until it is
     # mapped — it is LISTED below for Finance but never counted as collected.
     total = mapped_total
 
-    monthly = _by_month(rows, period, "_date", "segment", ("on_time", "late"), "amount")
-    modes: dict[str, float] = defaultdict(float)
-    for r in rows:
-        modes[r["mode"]] += r["amount"]
     payers = {r["customer_id"] for r in rows} | {r["customer_id"] for r in on_account}
     return {
         "title": "Cash collected",
@@ -717,19 +873,8 @@ def m_collected(db, period: Period, today: date, customer_id=None, project_id=No
                 tone="warning" if on_account_total else "neutral",
                 sub=f"{len(on_account)} receipts — not counted until mapped"),
         ],
-        "charts": [
-            chart("monthly", "Collected month by month (the invoice's work month)", monthly,
-                  [series("on_time", "On time", "success"), series("late", "Paid late", "warning")]),
-            chart("customers", "Who paid us", _by_customer(rows, ["amount"], "amount"),
-                  [series("amount", "Collected", "success")]),
-            chart("pos", "Purchase orders — collected vs what is left",
-                  top_rows([{"label": p["po_number"], "collected_here": p["collected_here"], "balance": p["balance"]}
-                            for p in po_rows], "collected_here", ["collected_here", "balance"]),
-                  [series("collected_here", "Collected this period", "success"), series("balance", "Left on the PO", "brand")]),
-            chart("modes", "How it came in", top_rows([{"label": k, "amount": round(v, 2)} for k, v in modes.items()],
-                                                      "amount", ["amount"]),
-                  [series("amount", "Amount", "brand")]),
-        ],
+        # 15 Dec 2026 (user ask): no charts on the Received / Collected page — tiles and tables only.
+        "charts": [],
         "segments": segments(rows, [("on_time", "Paid on time", "success"), ("late", "Paid late", "warning")], "amount"),
         "default_segment": scope if scope in ("on_time", "late") else None,
         "tables": [
@@ -743,15 +888,9 @@ def m_collected(db, period: Period, today: date, customer_id=None, project_id=No
             ], _strip(rows)),
             table("pos", "Purchase orders behind this cash", PO_COLUMNS + [col("collected_here", "Collected this period", "money")],
                   _strip(po_rows)),
-            table("on_account", "Received but not yet mapped to an invoice", [
-                col("received_date", "Received", "date"), col("customer", "Customer", link="customer_link"),
-                col("branch", "Branch"), col("amount", "Amount", "money"),
-                col("on_account", "Not on an invoice", "money"), col("mode", "Mode"),
-                col("reference", "Reference", link="link"),
-            ], on_account, subtitle="Open the receipt and map it — until then the invoices still read as unpaid."),
+            table("on_account", "Received but not yet mapped to an invoice", ON_ACCOUNT_COLUMNS, _strip(on_account), subtitle="Open the receipt and map it — until then the invoices still read as unpaid."),
         ],
-        "related": [{"metric": "billed", "label": "Billed"}, {"metric": "outstanding", "label": "Outstanding"},
-                    {"metric": "dso", "label": "DSO"}, {"metric": "po", "label": "Purchase orders"}],
+        "related": [{"metric": "billed", "label": "Billed"}, {"metric": "outstanding", "label": "Outstanding"}],
         "notes": ["Collected = payments mapped to Tax invoices, GST included, counted in the invoice's WORK month "
                   "(June and July work paid in September is June / July money).",
                   "Money received but not mapped to an invoice yet stays in Received Amount and is not counted "
@@ -769,6 +908,8 @@ def m_outstanding(db, period: Period, today: date, customer_id=None, project_id=
                               Invoice.invoice_date <= period.end], today, customer_id, project_id)
     for r in rows:
         r["segment"] = r["late_bucket"] or "not_due"
+    if scope == "overdue":
+        return _overdue_page(db, period, [r for r in rows if r["days_late"] > 0], customer_id, project_id)
     rows.sort(key=lambda r: (-r["days_late"], -r["balance"]))
     total = sum(r["balance"] for r in rows)
     overdue = sum(r["balance"] for r in rows if r["days_late"] > 0)
@@ -776,27 +917,9 @@ def m_outstanding(db, period: Period, today: date, customer_id=None, project_id=
         select(sa.func.coalesce(sa.func.sum(TdsRecord.tds_balance), 0))
         .where(TdsRecord.invoice_id.in_([r["id"] for r in rows] or [0]))
     ).scalar() if rows else 0
-    buckets = [{"label": label, "balance": round(sum(r["balance"] for r in rows if r["segment"] == key), 2),
-                "invoices": sum(1 for r in rows if r["segment"] == key)} for key, label, _ in LATE_BUCKETS]
-    by_cust: dict[str, dict] = {}
-    for r in rows:
-        slot = by_cust.setdefault(r["customer"] or "—", {"label": r["customer"] or "—", "not_due": 0.0, "overdue": 0.0})
-        slot["overdue" if r["days_late"] > 0 else "not_due"] += r["balance"]
-    for s in by_cust.values():
-        s["total"] = round(s["not_due"] + s["overdue"], 2)
-        s["not_due"], s["overdue"] = round(s["not_due"], 2), round(s["overdue"], 2)
-    # When the money should land: open balances by their due month (past due → this month).
-    land: dict[str, dict] = {}
-    this_month = Month(today.year, today.month)
-    for r in rows:
-        d = r["_due"] or today
-        m = this_month if d < this_month.start else Month(d.year, d.month)
-        slot = land.setdefault(m.key, {"label": m.start.strftime("%b %y"), "key": m.key, "overdue": 0.0, "due": 0.0})
-        slot["overdue" if r["days_late"] > 0 else "due"] += r["balance"]
-    landing = [dict(v, overdue=round(v["overdue"], 2), due=round(v["due"], 2)) for _, v in sorted(land.items())][:8]
     oldest = max((r["days_late"] for r in rows), default=0)
     return {
-        "title": "Outstanding" if scope != "overdue" else "Overdue",
+        "title": "Outstanding",
         "question": "Every invoice still waiting for money — how late, from whom, and when it should land",
         "kpis": [
             kpi("outstanding", "Outstanding", round(total, 2), tone="warning" if total else "success",
@@ -808,21 +931,12 @@ def m_outstanding(db, period: Period, today: date, customer_id=None, project_id=
             kpi("oldest", "Oldest overdue", oldest, "days", "danger" if oldest > 90 else "warning" if oldest else "success"),
             kpi("tds", "TDS still to come", _r(tds), sub="withheld by customers, certificate pending"),
         ],
-        "charts": [
-            chart("ageing", "How late", buckets, [series("balance", "Balance", "danger"), series("invoices", "Invoices", "neutral", off=True)]),
-            chart("customers", "Who owes us", top_rows(list(by_cust.values()), "total", ["not_due", "overdue", "total"]),
-                  [series("overdue", "Overdue", "danger", "o"), series("not_due", "Not yet due", "success", "o"),
-                   series("total", "Total", "neutral", off=True)]),
-            chart("landing", "When it should land", landing,
-                  [series("overdue", "Already late (chase now)", "danger", "l"), series("due", "Due in this month", "brand", "l")],
-                  subtitle="By due date; anything already late is counted in the current month"),
-        ],
+        # 15 Dec 2026 (user ask): no charts on the Outstanding / Overdue page — tiles and tables only.
+        "charts": [],
         "segments": segments(rows, LATE_BUCKETS, "balance"),
         "default_segment": None,
-        "default_segments": [k for k, _, _ in LATE_BUCKETS if k != "not_due"] if scope == "overdue" else None,
         "tables": [table("invoices", "Open invoices", INVOICE_COLUMNS, _strip(rows))],
-        "related": [{"metric": "collected", "label": "Cash collected"}, {"metric": "dso", "label": "DSO"},
-                    {"metric": "billed", "label": "Billed"}],
+        "related": [{"metric": "collected", "label": "Cash collected"}, {"metric": "billed", "label": "Billed"}],
         "notes": [f"Open Tax invoices dated up to {period.end:%d %b %Y}, as of today.",
                   "Days late count from the invoice's due date, else invoice date + 30 days."]
                  + _scope_note(customer_id, project_id),
@@ -831,6 +945,147 @@ def m_outstanding(db, period: Period, today: date, customer_id=None, project_id=
 
 def m_overdue(db, period, today, customer_id=None, project_id=None, scope=None) -> dict:
     return m_outstanding(db, period, today, customer_id, project_id, scope="overdue")
+
+
+OVERDUE_COLUMNS = [
+    col("invoice", "Invoice", link="link"), col("invoice_date", "Invoice date", "date"),
+    col("work_month", "Work month"), col("customer", "Customer", link="customer_link"),
+    col("branch", "Branch", hidden=True), col("project", "Project", link="project_link", hidden=True),
+    col("employee", "Employee", link="employee_link"), col("po_number", "PO", link="po_link", hidden=True),
+    col("grand_total", "Invoice value", "money"), col("paid", "Received in bank", "money"),
+    col("tds", "TDS deducted", "money"), col("balance", "Overdue amount", "money"),
+    col("due_date", "Due date", "date"), col("days_late", "Days late", "days"),
+    col("stage_label", "Where it stands", "badge"),
+]
+
+
+def _overdue_page(db, period: Period, rows: list[dict], customer_id, project_id) -> dict:
+    """15 Dec 2026 (user ask) — the Overdue tile's page: ONLY the invoices past their due
+    date, so the table adds up to the tile (`revenue_report._ageing`, every year)."""
+    rows.sort(key=lambda r: (-r["days_late"], -r["balance"]))
+    total = _sum(rows, "balance")
+    over90 = _sum([r for r in rows if r["days_late"] > 90], "balance")
+    oldest = max((r["days_late"] for r in rows), default=0)
+    late_defs = [d for d in LATE_BUCKETS if d[0] != "not_due"]
+    return {
+        "title": "Overdue",
+        "question": f"Every open invoice past its due date, as of today — dated up to {period.end:%d %b %Y}, any year",
+        "kpis": [
+            kpi("overdue", "Overdue", total, tone="danger" if total else "success",
+                sub=f"{len(rows)} invoices", go={"segments": [], "sort": "balance"}),
+            kpi("customers", "Customers", len({r["customer_id"] for r in rows}), "int",
+                go={"segments": [], "sort": "customer"}),
+            kpi("over90", "More than 90 days late", over90, tone="danger" if over90 else "success",
+                go={"segments": ["late_90_plus"], "sort": "balance"}),
+            kpi("oldest", "Oldest", oldest, "days", "danger" if oldest > 90 else "warning" if oldest else "success",
+                go={"segments": [], "sort": "days_late"}),
+        ],
+        "charts": [],
+        "segments": segments(rows, late_defs, "balance"),
+        "default_segment": None,
+        "tables": [table("invoices", "Overdue invoices", OVERDUE_COLUMNS, _strip(rows),
+                         subtitle="The Overdue amount column adds up to the tile on the Dashboard.")],
+        "related": [{"metric": "billed", "scope": "due", "label": "Total Due"},
+                    {"metric": "outstanding", "label": "Every open invoice"}],
+        "notes": [f"Open Tax invoices dated up to {period.end:%d %b %Y} — this year and earlier years — as of today.",
+                  "Overdue amount = the invoice's open balance: invoice value − cash received − TDS deducted − "
+                  "credit notes / settlements. TDS certificates still to come are not in it.",
+                  "Due date = the invoice's own, else invoice date + 30 days. Days late are counted to today."]
+                 + _scope_note(customer_id, project_id),
+    }
+
+
+# --------------------------------------------------------------------------- finance: ready to bill
+
+
+def m_ready(db, period: Period, today: date, customer_id=None, project_id=None, scope=None) -> dict:
+    """15 Dec 2026 (user ask) — the Ready to bill tile's page: the SAME sheets as
+    `revenue_report._pipeline.approved_uninvoiced` (approved, no invoice row of any kind),
+    each with its frozen amount, so the table adds up to the tile."""
+    from models import Employee
+    from services.revenue_report import _user_names
+
+    invoiced = select(Invoice.id).where(Invoice.timesheet_id == Timesheet.id).exists()
+    q = (select(Timesheet.id, Timesheet.year, Timesheet.month, Timesheet.period_start_date,
+                Timesheet.period_end_date, Timesheet.approved_at, Timesheet.approved_by,
+                Timesheet.approved_figures, Timesheet.employee_id, Timesheet.project_id,
+                Employee.first_name, Employee.last_name, Employee.employee_code,
+                Project.name, Customer.id, Customer.name)
+         .join(Project, Project.id == Timesheet.project_id)
+         .outerjoin(Customer, Customer.id == Project.customer_id)
+         .outerjoin(Employee, Employee.id == Timesheet.employee_id)
+         .where(Timesheet.status == TimesheetStatus.APPROVED, ~invoiced))
+    if customer_id:
+        q = q.where(Project.customer_id == customer_id)
+    if project_id:
+        q = q.where(project_clause(Timesheet.project_id, project_id))
+    raw = db.execute(q).all()
+    names = {}
+    try:
+        with db.begin_nested():
+            names = _user_names(db, {r[6] for r in raw if r[6]})
+    except Exception:  # noqa: BLE001 — names are extra
+        names = {}
+    rows = []
+    for (tid, yr, mo, pstart, pend, approved_at, approved_by, figures, eid, pid, fn, ln, code,
+         pname, cid, cname) in raw:
+        fig = figures if isinstance(figures, dict) else {}
+        summ = fig.get("summary") or {}
+        amount = _r((fig.get("totals") or {}).get("sub_total"))
+        work = date(yr, mo, 1) if yr and mo else None
+        approved_day = approved_at.date() if approved_at else None
+        rows.append({
+            "id": tid, "link": f"timesheets/{tid}", "sheet": f"Timesheet #{tid}",
+            "employee": " ".join(x for x in (fn, ln) if x) or f"Employee #{eid}", "employee_code": code,
+            "employee_link": f"employees/{eid}" if eid else None,
+            "customer_id": cid, "customer": cname, "customer_link": f"customers/{cid}" if cid else None,
+            "project": pname, "project_link": f"projects/{pid}" if pid else None,
+            "work_month": work.strftime("%b %Y") if work else None, "_date": work,
+            "work_period": (f"{pstart:%d %b} – {pend:%d %b %Y}" if pstart and pend else None),
+            "billable_days": _r(summ.get("total_billable_days") or summ.get("billable_days")),
+            "billable_hours": _r(summ.get("total_billable_hours") or summ.get("billable_hours")),
+            "amount": amount, "frozen": bool(fig.get("totals")),
+            "approved_on": _iso(approved_day), "approved_by": names.get(approved_by) if approved_by else None,
+            "waiting": (today - approved_day).days if approved_day else None,
+            "segment": "frozen" if fig.get("totals") else "no_figures",
+        })
+    rows.sort(key=lambda r: (-(r["waiting"] or 0), r["id"]))
+    total = _sum(rows, "amount")
+    no_fig = [r for r in rows if not r["frozen"]]
+    oldest = max((r["waiting"] or 0 for r in rows), default=0)
+    return {
+        "title": "Ready to bill",
+        "question": "Approved timesheets that have no invoice yet — the work to turn into a Proforma",
+        "kpis": [
+            kpi("amount", "Ready to bill", total, tone="warning" if total else "success",
+                sub=f"{len(rows)} approved timesheets · before GST", go={"segments": [], "sort": "amount"}),
+            kpi("customers", "Customers", len({r["customer_id"] for r in rows if r["customer_id"]}), "int",
+                go={"segments": [], "sort": "customer"}),
+            kpi("oldest", "Oldest approval", oldest, "days", "danger" if oldest > 30 else "warning" if oldest > 7 else "success",
+                sub="days since it was approved", go={"segments": [], "sort": "waiting"}),
+            kpi("no_figures", "Approved without an amount", len(no_fig), "int", "warning" if no_fig else "success",
+                sub="approved before amounts were saved — counted as ₹0", go={"segments": ["no_figures"]}),
+        ],
+        "charts": [],
+        "segments": segments(rows, [("frozen", "Amount on record", "brand"), ("no_figures", "No amount on record", "warning")],
+                             "amount"),
+        "default_segment": None,
+        "tables": [table("sheets", "Approved timesheets not yet invoiced", [
+            col("sheet", "Timesheet", link="link"), col("employee", "Employee", link="employee_link"),
+            col("employee_code", "Emp ID", hidden=True), col("customer", "Customer", link="customer_link"),
+            col("project", "Project", link="project_link"), col("work_month", "Work month"),
+            col("work_period", "Period", hidden=True), col("billable_days", "Billable days", "num"),
+            col("billable_hours", "Billable hours", "num", hidden=True), col("amount", "Amount (Ex. Tax)", "money"),
+            col("approved_on", "Approved on", "date"), col("approved_by", "Approved by"),
+            col("waiting", "Days waiting", "days"),
+        ], _strip(rows), subtitle="The Amount column adds up to the tile on the Dashboard. Open a timesheet to raise its Proforma.")],
+        "related": [{"metric": "billed", "label": "Revenue — every invoice"}],
+        "notes": ["Every APPROVED timesheet with no invoice of any kind (Proforma or tax invoice) attached, any month.",
+                  "Amount = the value before GST worked out and saved when the timesheet was approved.",
+                  "Not listed here: a timesheet whose Proforma Finance returned, and a timesheet split across POs once "
+                  "its first part is raised — both still have an invoice attached. Invoices ▸ Pending work lists those too."]
+                 + _scope_note(customer_id, project_id),
+    }
 
 
 # --------------------------------------------------------------------------- finance: margin
@@ -1630,7 +1885,7 @@ METRICS = {
     "billed": ("finance", m_billed), "collected": ("finance", m_collected),
     "outstanding": ("finance", m_outstanding), "overdue": ("finance", m_overdue),
     "margin": ("finance", m_margin), "target": ("finance", m_target), "dso": ("finance", m_dso),
-    "po": ("finance", m_po),
+    "po": ("finance", m_po), "ready": ("finance", m_ready),
     # customer
     "customers": ("customer", m_customers), "deployed": ("customer", m_deployed),
     # sales
@@ -1654,10 +1909,19 @@ def _scope_options(db: Session, period: Period) -> dict | None:
         return None
 
 
+#: Pages that can count by the invoice date (`basis=invoice`) as well as the work month.
+BASIS_METRICS = frozenset({"billed", "collected"})
+
+
 def drilldown(db: Session, metric: str, month_raw: str | None = None, period_raw: str | None = None,
               today: date | None = None, customer_id: int | None = None, project_id: int | None = None,
-              scope: str | None = None, branch_id: int | None = None) -> dict:
-    """One drill-down page. Raises ValueError on an unknown metric / bad period."""
+              scope: str | None = None, branch_id: int | None = None,
+              basis: str | None = None) -> dict:
+    """One drill-down page. Raises ValueError on an unknown metric / bad period.
+
+    `basis="invoice"` (15 Dec 2026): Billed and Collected count by the invoice
+    date — the Customer Ledger's rule, which the Customer tab follows; the
+    Finance tab keeps the work month (no basis)."""
     metric = (metric or "").strip().lower()
     if metric not in METRICS:
         raise ValueError(f"Unknown metric {metric!r}; expected one of {', '.join(sorted(METRICS))}")
@@ -1666,8 +1930,19 @@ def drilldown(db: Session, metric: str, month_raw: str | None = None, period_raw
     tab, fn = METRICS[metric]
     # 2 Nov 2026 — a branch is the tuple of its projects (`revenue_report.scope_projects`).
     scoped = scope_projects(db, customer_id, project_id, branch_id)
-    body = fn(db, period, today, customer_id, scoped, (scope or "").strip().lower() or None)
-    filters = {"customer_id": customer_id, "project_id": project_id, "branch_id": branch_id, "scope": scope}
+    basis = "invoice" if (basis or "").strip().lower() == "invoice" else None
+    if basis and metric in BASIS_METRICS:
+        body = fn(db, period, today, customer_id, scoped, (scope or "").strip().lower() or None, basis=basis)
+        body["notes"] = ["Counted by the invoice date — the Customer Ledger's rule (the Customer tab's basis). "
+                         "The Finance tab counts the same invoices by their work month."] + list(body.get("notes") or [])
+    else:
+        basis = None
+        body = fn(db, period, today, customer_id, scoped, (scope or "").strip().lower() or None)
+    if tab == "finance":
+        # 15 Dec 2026 (user ask): a Finance tile opens the invoices behind it — no charts.
+        body["charts"] = []
+    filters = {"customer_id": customer_id, "project_id": project_id, "branch_id": branch_id, "scope": scope,
+               "basis": basis}
     if tab == "finance":
         # 4 Nov 2026 (user ask: "all required filters") — the customer → branch → project
         # pickers the Revenue report and the Finance tab use, on every Finance drill page.

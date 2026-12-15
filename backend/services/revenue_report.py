@@ -476,16 +476,30 @@ def work_date(ts_year, ts_month, invoice_date):
     return invoice_date
 
 
+def _basis_clause(start: date, end: date, basis: str):
+    """The date window: `work` (the dashboards' rule since 5 Nov 2026 — the
+    timesheet's month) or `invoice` (the date printed on the invoice — the
+    Customer Ledger's rule, which the Customer tab follows since 15 Dec 2026)."""
+    if basis == "invoice":
+        return sa_and(Invoice.invoice_date >= start, Invoice.invoice_date <= end)
+    return work_window_clause(start, end)
+
+
 def _invoices_in_window(db: Session, start: date, end: date,
-                        customer_id: int | None = None, project_id: int | None = None) -> list[dict]:
+                        customer_id: int | None = None, project_id: int | None = None,
+                        *, basis: str = "work", with_projectless: bool = False) -> list[dict]:
     """Every invoice in the window with the dimensions the report splits by.
 
     The employee columns come through `Invoice.timesheet_id` — a timesheet-driven
     invoice names exactly one project employee, which is what makes employee-wise
     revenue possible at all. A manually raised invoice has no timesheet, so it
     lands in the "not linked to a timesheet" bucket rather than being dropped.
+
+    `basis="invoice"` counts by the invoice date and `with_projectless=True`
+    keeps invoices raised with no project (customer = the PO's) — together the
+    Customer Ledger's rule, used by the Customer tab (15 Dec 2026).
     """
-    rows = db.execute(
+    stmt = (
         select(
             Invoice.id, Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date,
             _x(Invoice.sub_total), _x(Invoice.tax_amount), _x(Invoice.grand_total),
@@ -495,23 +509,27 @@ def _invoices_in_window(db: Session, start: date, end: date,
             CustomerBranch.branch_name, Project.name,
             Invoice.timesheet_id, Timesheet.employee_id,
             Employee.first_name, Employee.last_name, Employee.employee_code, Employee.current_ctc,
-            Timesheet.year, Timesheet.month,
-        )
-        .join(Project, Project.id == Invoice.project_id)
+            Timesheet.year, Timesheet.month, Invoice.customer_approved_at,
+        ).select_from(Invoice))
+    stmt = (stmt.outerjoin(Project, Project.id == Invoice.project_id) if with_projectless
+            else stmt.join(Project, Project.id == Invoice.project_id))
+    rows = db.execute(
+        stmt
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
         .join(Customer, Customer.id == INVOICE_CUSTOMER_ID)
         .outerjoin(Opportunity, Opportunity.id == Project.opportunity_id)
         .outerjoin(CustomerBranch, CustomerBranch.id == Project.branch_id)
         .outerjoin(Timesheet, Timesheet.id == Invoice.timesheet_id)
         .outerjoin(Employee, Employee.id == Timesheet.employee_id)
-        .where(work_window_clause(start, end),
+        .where(_basis_clause(start, end, basis),
                *_invoice_filters(customer_id, project_id))
     ).all()
     # `invoice_date` here is the date the invoice COUNTS on (its work month);
     # `issued_on` is the date printed on it (due dates and DSO use that one).
     return [
         {
-            "id": r[0], "number": r[1], "invoice_date": work_date(r[23], r[24], r[2]),
+            "id": r[0], "number": r[1],
+            "invoice_date": r[2] if basis == "invoice" else work_date(r[23], r[24], r[2]),
             "issued_on": r[2], "due_date": r[3],
             "sub_total": _num(r[4]), "tax": _num(r[5]), "grand_total": _num(r[6]),
             "balance": _num(r[7]), "status": getattr(r[8], "value", r[8]),
@@ -523,6 +541,8 @@ def _invoices_in_window(db: Session, start: date, end: date,
             "employee": " ".join(p for p in (r[19], r[20]) if p) or None,
             "employee_code": r[21],
             "employee_ctc": _num(r[22]) if r[22] is not None else None,
+            # 15 Dec 2026: Due counts an invoice only once the customer approved it.
+            "customer_approved": r[25] is not None,
         }
         for r in rows
     ]
@@ -530,7 +550,8 @@ def _invoices_in_window(db: Session, start: date, end: date,
 
 def _payments_in_window(db: Session, start: date, end: date,
                         customer_id: int | None = None, project_id=None,
-                        branch_id: int | None = None) -> list[dict]:
+                        branch_id: int | None = None, *, basis: str = "work",
+                        with_projectless: bool = False) -> list[dict]:
     """Money received, placed in the month it BELONGS to (2 Nov 2026, user rule).
 
     * Money mapped to an invoice counts in the month of that INVOICE's date —
@@ -547,18 +568,23 @@ def _payments_in_window(db: Session, start: date, end: date,
     # 5 Nov 2026 (user rules): payments count in the invoice's WORK month, and
     # money still on account (not mapped to an invoice) is NOT on the dashboard —
     # it stays in Received Amount until Finance maps it.
-    rows = db.execute(
+    stmt = (
         select(Invoice.invoice_date, _x(InvoicePayment.amount), INVOICE_CUSTOMER_ID, Invoice.project_id,
                InvoicePayment.payment_date, Invoice.id, InvoicePayment.receipt_id,
                Timesheet.year, Timesheet.month, InvoicePayment.created_at, _x(InvoicePayment.gst_part))
-        .join(Invoice, Invoice.id == InvoicePayment.invoice_id)
-        .join(Project, Project.id == Invoice.project_id)
+        .select_from(InvoicePayment)
+        .join(Invoice, Invoice.id == InvoicePayment.invoice_id))
+    stmt = (stmt.outerjoin(Project, Project.id == Invoice.project_id) if with_projectless
+            else stmt.join(Project, Project.id == Invoice.project_id))
+    rows = db.execute(
+        stmt
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
         .outerjoin(Timesheet, Timesheet.id == Invoice.timesheet_id)
-        .where(work_window_clause(start, end),
+        .where(_basis_clause(start, end, basis),
                *_invoice_filters(customer_id, project_id))
     ).all()
-    return [{"date": work_date(r[7], r[8], r[0] or r[4]), "amount": _num(r[1]),
+    return [{"date": ((r[0] or r[4]) if basis == "invoice" else work_date(r[7], r[8], r[0] or r[4])),
+             "amount": _num(r[1]),
              "customer_id": r[2], "project_id": r[3], "paid_on": r[4], "invoice_id": r[5],
              "receipt_id": r[6], "on_account": False,
              # When the payment was recorded / mapped — the dashboard's "mapping

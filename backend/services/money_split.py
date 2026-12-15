@@ -41,6 +41,15 @@ up to Revenue (Ex. Tax):
 value before GST − its cash − TDS deducted — so a customer who paid only the GST
 reads the whole value before GST due. Older payments keep the pro-rata estimate.
 
+15 Dec 2026 (user rule): an invoice reaches Due only once Sales has confirmed the
+customer approved it (`invoices.customer_approved_at`). Until then its Due Bank,
+Due TDS, Total Due and Due (Ex. Tax) read 0 and the same money is reported as
+`awaiting_approval` (with GST) / `awaiting_approval_ex` (before GST) — shown beside
+Due, never inside it. Revenue and Receivable still count from the day the tax
+invoice is generated. An invoice that already has cash or TDS booked counts as
+approved (money in means the customer accepted it). A row with no
+`customer_approved` key (an older caller) counts as approved.
+
 Everything except `tds_by_invoice` is PURE.
 """
 from __future__ import annotations
@@ -53,7 +62,18 @@ from sqlalchemy.orm import Session
 
 KEYS = ("revenue_ex", "revenue_inc", "receivable_bank", "receivable_tds", "received_bank",
         "received_tds", "due_bank", "due_tds", "total_due", "expected_tds",
-        "received_ex", "due_ex")
+        "received_ex", "due_ex", "awaiting_approval", "awaiting_approval_ex")
+
+#: The keys that move to "awaiting approval" while the customer has not approved.
+DUE_KEYS = ("due_bank", "due_tds", "total_due", "due_ex", "expected_tds")
+
+
+def counts_as_due(inv: dict, cash: float = 0.0, tds_booked: float = 0.0) -> bool:
+    """True when the invoice's open money belongs in Due (15 Dec 2026): the customer
+    approved it, money is already in, or the caller does not know. PURE."""
+    if inv.get("customer_approved") is not False:
+        return True
+    return _f(cash) > 0.005 or _f(tds_booked) > 0.005
 
 
 def ex_tax_split(sub_total: float, grand_total: float, balance: float, paid_in_full: bool) -> tuple[float, float]:
@@ -122,14 +142,21 @@ def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float,
         received_ex, due_ex = exact_due_ex(ex, cash, gst_cash, booked, balance, paid_in_full)
     else:
         received_ex, due_ex = ex_tax_split(ex, inc, balance, paid_in_full)
-    return {
+    out = {
         "received_ex": received_ex, "due_ex": due_ex,
         "revenue_ex": ex, "revenue_inc": inc,
         "receivable_bank": rec_bank, "receivable_tds": rec_tds,
         "received_bank": cash, "received_tds": min(tds_in, rec_tds),
         "due_bank": due_bank, "due_tds": due_tds, "total_due": due_bank + due_tds,
         "expected_tds": expected,
+        "awaiting_approval": 0.0, "awaiting_approval_ex": 0.0,
     }
+    if not counts_as_due(inv, cash, booked):
+        out["awaiting_approval"] = out["total_due"]
+        out["awaiting_approval_ex"] = out["due_ex"]
+        for k in DUE_KEYS:
+            out[k] = 0.0
+    return out
 
 
 def money_by_month(months, invoices: list[dict], payments: list[dict],

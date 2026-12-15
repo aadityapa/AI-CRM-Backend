@@ -52,26 +52,12 @@ def test_billed_adds_up_to_the_tile_and_says_where_each_invoice_stands(book):
     assert by["INV-3"]["days_late"] > 0 and by["INV-3"]["link"].startswith("invoices/")
     segs = {s["key"]: s["count"] for s in page["segments"]}
     assert segs["paid"] == 1 and segs["partially_paid"] == 1
-    # 7 Nov 2026 (CEO ask): the first chart IS the dashboard's "How the year unfolded" —
-    # the ten money words (kind "money") — so the ticks chosen there open here unchanged.
-    monthly = page["charts"][0]
-    assert monthly["key"] == "money_monthly" and monthly["kind"] == "money"
-    assert [s["key"] for s in monthly["series"]] == [
-        "revenue_ex", "revenue_inc", "received_ex", "due_ex", "receivable_bank", "receivable_tds",
-        "received_bank", "received_tds", "due_bank", "due_tds", "total_due", "predicted"]
-    # 20 Nov 2026 — Received + Due (Ex. Tax) add up to Revenue (Ex. Tax), month by month.
-    for m in monthly["rows"]:
-        assert m["received_ex"] + m["due_ex"] == pytest.approx(m["revenue_ex"], abs=0.05)
-    assert not any(s.get("stack") for s in monthly["series"])
-    assert round(sum(m["revenue_ex"] for m in monthly["rows"]), 2) == tile
-    # Every table row names its month, so a month bar narrows the table to exactly its invoices.
-    for m in monthly["rows"]:
-        in_month = [r for r in rows if r.get("month_key") == m["key"]]
-        assert round(sum(r["revenue_ex"] for r in in_month), 2) == round(m["revenue_ex"], 2)
-        assert round(sum(r["total_due"] for r in in_month), 2) == round(m["total_due"], 2)
-        assert m["invoices"] == len(in_month)
-    # Predicted on EVERY month, with its project / people count for the tooltip.
-    assert all("predicted" in m and "predicted_projects" in m for m in monthly["rows"])
+    # 15 Dec 2026 (user ask): a Finance tile opens its invoices — no charts on the page.
+    assert page["charts"] == []
+    # 20 Nov 2026 — Received + Due (Ex. Tax) add up to Revenue (Ex. Tax), invoice by invoice.
+    for r in rows:
+        assert r["received_ex"] + r["due_ex"] == pytest.approx(r["revenue_ex"], abs=0.05)
+    assert round(sum(r["revenue_ex"] for r in rows), 2) == tile
     # The page matches the dashboard's own split (services/money_split) to the rupee.
     dash = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]["money"]
     for k in ("revenue_ex", "revenue_inc", "received_ex", "due_ex", "receivable_bank", "receivable_tds", "received_bank",
@@ -123,7 +109,13 @@ def test_outstanding_and_overdue_scope(book):
     page = _page(book, "outstanding")
     assert {r["invoice"] for r in page["tables"][0]["rows"]} == {"INV-1", "INV-3"}
     overdue = _page(book, "overdue")
-    assert overdue["title"] == "Overdue" and "not_due" not in overdue["default_segments"]
+    assert overdue["title"] == "Overdue"
+    # 15 Dec 2026: ONLY the invoices past their due date — the table adds up to the tile.
+    orows = overdue["tables"][0]["rows"]
+    assert orows and all(r["days_late"] > 0 for r in orows)
+    assert "not_due" not in {sg["key"] for sg in overdue["segments"]}
+    tile = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]["ageing"]["overdue_total"]
+    assert round(sum(r["balance"] for r in orows), 2) == pytest.approx(tile, abs=0.05)
 
 
 def test_people_and_sales_pages_scope(book):
@@ -154,7 +146,7 @@ def test_route_keeps_the_ceo_gate():
     src = inspect.getsource(dashboards.ceo_drilldown)
     assert 'role_required("Finance", "Sales", "Sales_Head")' in src
     assert "key not in FINANCE_METRICS and not user.is_admin" in src
-    assert cd.FINANCE_METRICS == {"billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po"}
+    assert cd.FINANCE_METRICS == {"billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po", "ready"}
 
 
 def test_billing_tracker_summary_counts_the_same_rows():
@@ -171,3 +163,41 @@ def test_billing_tracker_summary_counts_the_same_rows():
     assert [m["label"] for m in s["by_month"]] == ["Aug 26", "Sep 26"]
     assert s["by_month"][0]["to_raise"] == 1 and s["by_month"][0]["due"] == 1
     assert next(b for b in s["late"] if b["key"] == "late_1_30")["balance"] == 100.0
+
+
+def test_received_and_overdue_pages_carry_no_charts(book):
+    """15 Dec 2026 (user ask): the Received / Collected and Outstanding / Overdue drill
+    pages show tiles and tables only — no bar charts — for every login."""
+    for metric in ("collected", "outstanding", "overdue"):
+        page = _page(book, metric)
+        assert page["charts"] == [], metric
+        assert page["tables"] and page["kpis"], metric
+        assert all(r["metric"] not in ("dso", "po") for r in page["related"]), metric
+
+
+def test_every_finance_tile_opens_a_list_that_adds_up_to_it(book):
+    """15 Dec 2026 (user ask): clicking a Finance tile shows no graph — just the records
+    behind it, and they add up to the tile's figure."""
+    for metric in ("billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po", "ready"):
+        assert _page(book, metric)["charts"] == [], metric
+    money = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]["money"]
+    rec = _page(book, "billed", scope="received")
+    rrows = rec["tables"][0]["rows"]
+    assert rec["title"] == "Received (Ex. Tax)" and rrows
+    assert round(sum(r["received_ex"] for r in rrows), 2) == pytest.approx(money["received_ex"], abs=0.05)
+    assert {k["key"]: k for k in rec["kpis"]}["received_ex"]["value"] == pytest.approx(money["received_ex"], abs=0.05)
+    due = _page(book, "billed", scope="due")
+    drows = due["tables"][0]["rows"]
+    assert due["title"] == "Total Due" and all(r["total_due"] > 0 for r in drows)
+    assert round(sum(r["total_due"] for r in drows), 2) == pytest.approx(money["total_due"], abs=0.05)
+    assert due["tables"][1]["key"] == "on_account"
+
+
+def test_ready_to_bill_lists_the_sheets_behind_the_tile(book):
+    data = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]
+    ready = data["pipeline"]["approved_uninvoiced"]
+    page = _page(book, "ready")
+    rows = page["tables"][0]["rows"]
+    assert len(rows) == ready["count"]
+    assert round(sum(r["amount"] for r in rows), 2) == pytest.approx(ready["amount"], abs=0.05)
+    assert all(r["link"].startswith("timesheets/") for r in rows)
