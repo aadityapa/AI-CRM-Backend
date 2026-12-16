@@ -87,6 +87,26 @@ COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("adjusted", "Adjusted", True),
     ("balance", "Balance", True),
 )
+#: Printed after Balance in an "all invoices" export only (16 Dec 2026), so Finance
+#: can see which lines the customer has not approved yet.
+APPROVAL_COLUMN = ("approval_label", "Customer approval", False)
+#: The three views of the approval switch — key → the words the export carries.
+APPROVAL_VIEWS = {None: "All invoices", True: "Customer approved invoices",
+                  False: "Invoices NOT yet approved by the customer"}
+
+
+def export_columns(approval_column: bool = False) -> tuple[tuple[str, str, bool], ...]:
+    """PURE."""
+    return COLUMNS + ((APPROVAL_COLUMN,) if approval_column else ())
+
+
+def approval_summary(rows: list[dict]) -> dict:
+    """Invoices · grand total · balance for all / approved / not approved. PURE."""
+    def part(rs: list[dict]) -> dict:
+        return {"invoices": len(rs), "grand_total": round(sum(_num(r["grand_total"]) for r in rs), 2),
+                "balance": round(sum(_num(r["balance"]) for r in rs), 2)}
+    return {"all": part(rows), "approved": part([r for r in rows if r["customer_approved"]]),
+            "not_approved": part([r for r in rows if not r["customer_approved"]])}
 
 
 def _d(v) -> Decimal:
@@ -277,6 +297,7 @@ def _line(inv: Invoice, prj, po, facets: dict, names: dict, last_paid: dict, tds
         "due_date": _iso(due), "days_late": days_late,
         "status_key": status["key"], "status_label": status["label"], "stage": stage,
         "irn": bool(inv.irn_number), "customer_approved": inv.customer_approved_at is not None,
+        "approval_label": "Approved" if inv.customer_approved_at is not None else "Not approved",
         "settled": adjusted > 0,
     }
 
@@ -437,9 +458,12 @@ def ledger(db: Session, f: LedgerFilters, *, today: date | None = None, group_by
     # opening + billed − money = closing on exactly the lines shown.
     scope = LedgerFilters(**{**f.__dict__, "status": (), "stage": (), "search": "", "amount_min": None,
                              "amount_max": None, "days_late_min": None, "due_from": None, "due_to": None,
-                             "tds": None, "gst_type": None, "irn": None, "approved": None})
+                             "tds": None, "gst_type": None, "irn": None})
     before = [r for r in before if keep(r, scope)]
     options = options_of(lines)
+    # The approval switch counts every line the OTHER filters keep (16 Dec 2026).
+    no_approval = LedgerFilters(**{**f.__dict__, "approved": None})
+    approval = approval_summary([r for r in lines if keep(r, no_approval)])
     kept = sort_rows([r for r in lines if keep(r, f)], f.sort)
     tot = totals(kept)
     opening = opening_balance(before)
@@ -448,7 +472,7 @@ def ledger(db: Session, f: LedgerFilters, *, today: date | None = None, group_by
         "window": {"from": _iso(f.date_from), "to": _iso(f.date_to), "as_of": today.isoformat()},
         "opening": opening, "totals": tot, "closing_balance": closing,
         "options": options, "columns": [{"key": k, "label": l, "money": m} for k, l, m in COLUMNS],
-        "all_count": len(lines),
+        "all_count": len(lines), "approval": approval, "approved_view": f.approved,
     }
     if group_by:
         out["groups"] = group_rows(kept, group_by)
@@ -466,14 +490,15 @@ def ledger(db: Session, f: LedgerFilters, *, today: date | None = None, group_by
 
 # ------------------------------------------------------------------ exports
 
-def to_csv(rows: list[dict]) -> str:
+def to_csv(rows: list[dict], approval_column: bool = False) -> str:
     """Formula-neutralised CSV in the column order. PURE."""
+    cols = export_columns(approval_column)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow([l for _, l, _ in COLUMNS])
+    w.writerow([l for _, l, _ in cols])
     for r in rows:
         line = []
-        for k, _, money in COLUMNS:
+        for k, _, money in cols:
             v = r.get(k)
             if money:
                 v = f"{float(v or 0):.2f}"
@@ -485,7 +510,7 @@ def to_csv(rows: list[dict]) -> str:
     return buf.getvalue()
 
 
-def to_xlsx(report: dict, title: str) -> bytes:
+def to_xlsx(report: dict, title: str, approval_column: bool = False) -> bytes:
     """One sheet — Finance's layout: title, window, the lines, totals; opening
     and closing balance rows."""
     from openpyxl import Workbook
@@ -495,19 +520,21 @@ def to_xlsx(report: dict, title: str) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Customer Ledger"
+    cols = export_columns(approval_column)
     navy = PatternFill("solid", fgColor="1E3A8A")
     white = Font(color="FFFFFF", bold=True)
     bold = Font(bold=True)
     ws.append([title])
     ws["A1"].font = Font(bold=True, size=13)
     w = report["window"]
-    ws.append([f"Invoice date {w['from'] or 'start'} to {w['to'] or 'today'} · as of {w['as_of']} · "
+    ws.append([f"{APPROVAL_VIEWS.get(report.get('approved_view'), 'All invoices')} · "
+               f"invoice date {w['from'] or 'start'} to {w['to'] or 'today'} · as of {w['as_of']} · "
                f"{report['total']} invoices"])
     ws.append([])
-    ws.append([l for _, l, _ in COLUMNS])
+    ws.append([l for _, l, _ in cols])
     for c in ws[4]:
         c.fill, c.font, c.alignment = navy, white, Alignment(wrap_text=True, vertical="center")
-    keys = [k for k, _, _ in COLUMNS]
+    keys = [k for k, _, _ in cols]
 
     def at(values: dict) -> list:
         """A row with each value under its column (by key)."""
@@ -519,7 +546,7 @@ def to_xlsx(report: dict, title: str) -> bytes:
     ws[ws.max_row][1].font = bold
     for r in report["rows"]:
         line = []
-        for k, _, money in COLUMNS:
+        for k, _, money in cols:
             v = r.get(k)
             if money:
                 v = float(v or 0)
@@ -532,7 +559,7 @@ def to_xlsx(report: dict, title: str) -> bytes:
         c.font = bold
     ws.append(at({"invoice_number": "Closing balance", "balance": report["closing_balance"]}))
     ws[ws.max_row][1].font = bold
-    for i, (k, _, money) in enumerate(COLUMNS, start=1):
+    for i, (k, _, money) in enumerate(cols, start=1):
         ws.column_dimensions[get_column_letter(i)].width = 16 if money else 18
         if money:
             for row in ws.iter_rows(min_row=5, min_col=i, max_col=i):

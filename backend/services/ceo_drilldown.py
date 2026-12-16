@@ -1877,6 +1877,165 @@ def m_rolloffs(db, period: Period, today: date, customer_id=None, project_id=Non
     }
 
 
+def m_predicted(db, period: Period, today: date, customer_id=None, project_id=None, scope=None) -> dict:
+    """16 Dec 2026 (user ask) — the page behind the Predicted revenue card: the
+    projects and people the prediction comes from. The SAME rows and rule as the
+    dashboard's Predicted bars (`_deployed_rows` + the open SOW / PO billing-plan
+    rows through `revenue_forecast.month_prediction`), summed over the period's
+    months, so the Predicted column adds up to the card."""
+    from services.revenue_forecast import month_prediction
+    from services.revenue_report import plan_end
+
+    deployed = _deployed_rows(db, customer_id, project_id)
+    try:
+        from services.po_billing_plan import forecast_rows as _sow_rows
+        sow = _sow_rows(db, customer_id, project_id)
+    except Exception:  # noqa: BLE001 — the plan rows are extra
+        logger.warning("SOW forecast rows for the predicted page failed", exc_info=True)
+        sow = []
+    months = _months(period)
+    cur_key = f"{today.year:04d}-{today.month:02d}"
+    # Names for the SOW rows (they carry ids only).
+    pids = {r.get("project_id") for r in sow if r.get("project_id")}
+    cids = {r.get("customer_id") for r in sow if r.get("customer_id")}
+    pnames, cnames = {}, {}
+    try:
+        with db.begin_nested():
+            if pids:
+                pnames = dict(db.execute(select(Project.id, Project.name).where(Project.id.in_(pids))).all())
+            if cids:
+                cnames = dict(db.execute(select(Customer.id, Customer.name).where(Customer.id.in_(cids))).all())
+    except Exception:  # noqa: BLE001
+        pass
+
+    def split(d: dict) -> tuple[float, float]:
+        done = ahead = 0.0
+        for m in months:
+            v = month_prediction([d], m)["amount"]
+            if m.key > cur_key:
+                ahead += v
+            else:
+                done += v
+        return done, ahead
+
+    people: list[dict] = []
+    for d in deployed:
+        done, ahead = split(d)
+        total = done + ahead
+        if total <= 0:
+            continue
+        end = plan_end(d)
+        rel = d.get("release")
+        if rel and period.start <= rel <= period.end and (not d.get("exit") or rel <= d["exit"]):
+            seg = "release"
+        elif end and period.start <= end <= period.end:
+            seg = "ends"
+        else:
+            seg = "full"
+        pid, cid, eid = d.get("project_id"), d.get("customer_id"), d.get("employee_id")
+        people.append({
+            "id": d.get("pe_id"), "employee": d.get("name") or f"Assignment #{d.get('pe_id')}",
+            "employee_code": d.get("employee_code"), "link": f"project-employees/{d.get('pe_id')}" if d.get("pe_id") else None,
+            "employee_link": f"employees/{eid}" if eid else None,
+            "customer_id": cid, "customer": d.get("customer"), "customer_link": f"customers/{cid}" if cid else None,
+            "project_id": pid, "project": d.get("project"), "project_link": f"projects/{pid}" if pid else None,
+            "monthly_rate": _r(_monthly_rate(d.get("rate"), d.get("unit"))), "unit": d.get("unit"),
+            "start": _iso(d.get("start")), "planned_end": _iso(end), "release": _iso(rel),
+            "predicted": _r(total), "predicted_done": _r(done), "predicted_ahead": _r(ahead),
+            "_date": d.get("start"), "segment": seg, "kind": "Team",
+        })
+    for r in sow:
+        done, ahead = split(r)
+        total = done + ahead
+        if total <= 0:
+            continue
+        pid, cid = r.get("project_id"), r.get("customer_id")
+        month_key = next(iter((r.get("sow") or {}).keys()), None)
+        people.append({
+            "id": f"sow{r.get('plan_item_id')}", "employee": "Milestone / PO billing plan", "employee_code": None,
+            "link": f"projects/{pid}?tab=milestones" if pid else None, "employee_link": None,
+            "customer_id": cid, "customer": cnames.get(cid), "customer_link": f"customers/{cid}" if cid else None,
+            "project_id": pid, "project": pnames.get(pid), "project_link": f"projects/{pid}" if pid else None,
+            "monthly_rate": None, "unit": None, "start": None, "planned_end": None, "release": None,
+            "predicted": _r(total), "predicted_done": _r(done), "predicted_ahead": _r(ahead),
+            "_date": date.fromisoformat(f"{month_key}-01") if month_key else None,
+            "segment": "sow", "kind": "SOW plan",
+        })
+    people.sort(key=lambda r: (-r["predicted"], str(r["employee"])))
+
+    projects: dict = {}
+    for p in people:
+        key = p["project_id"] or f"c{p['customer_id']}"
+        g = projects.setdefault(key, {
+            "id": key, "project": p["project"] or "No project", "project_link": p["project_link"],
+            "customer": p["customer"], "customer_link": p["customer_link"], "customer_id": p["customer_id"],
+            "heads": 0, "sow_rows": 0, "predicted": 0.0, "predicted_done": 0.0, "predicted_ahead": 0.0,
+            "releasing": 0})
+        if p["segment"] == "sow":
+            g["sow_rows"] += 1
+        else:
+            g["heads"] += 1
+        if p["segment"] == "release":
+            g["releasing"] += 1
+        for k in ("predicted", "predicted_done", "predicted_ahead"):
+            g[k] = _r(g[k] + p[k])
+    proj_rows = sorted(projects.values(), key=lambda g: -g["predicted"])
+
+    total = _sum(people, "predicted")
+    done = _sum(people, "predicted_done")
+    ahead = _sum(people, "predicted_ahead")
+    heads = sum(1 for p in people if p["segment"] != "sow")
+    releasing = [p for p in people if p["segment"] == "release"]
+    custs = {p["customer_id"] for p in people if p["customer_id"]}
+    return {
+        "title": "Predicted revenue",
+        "question": "Which projects and people the prediction comes from — the deployed team × each person's rate, plus milestones still to invoice",
+        "kpis": [
+            kpi("predicted", "Predicted revenue", total, sub=f"{heads} people · {len(proj_rows)} projects · before GST",
+                go={"segments": [], "sort": "predicted"}),
+            kpi("done", "Months so far", done, sub="what the team should have billed up to this month",
+                go={"segments": [], "where": "predicted_done", "sort": "predicted_done"}),
+            kpi("ahead", "Months ahead", ahead, "money", "brand", sub="still to come in this period",
+                go={"segments": [], "where": "predicted_ahead", "sort": "predicted_ahead"}),
+            kpi("customers", "Customers", len(custs), "int", go={"segments": [], "sort": "customer"}),
+            kpi("releasing", "Releasing in the period", len(releasing), "int", "warning" if releasing else "success",
+                sub="a planned release date cuts their prediction", go={"segments": ["release"]}),
+        ],
+        "charts": [],
+        "segments": segments(people, [("full", "On the project all period", "brand"),
+                                      ("ends", "Leaves in the period", "neutral"),
+                                      ("release", "Planned release", "warning"),
+                                      ("sow", "Milestone / PO plan", "success")], "predicted"),
+        "default_segment": None,
+        "tables": [
+            table("people", "People and plan rows behind the prediction", [
+                col("employee", "Employee / row", link="link"), col("employee_code", "Emp ID", hidden=True),
+                col("customer", "Customer", link="customer_link"), col("project", "Project", link="project_link"),
+                col("kind", "Kind", hidden=True), col("monthly_rate", "Monthly rate", "money"),
+                col("start", "On the project from", "date"), col("planned_end", "Planned end", "date"),
+                col("release", "Release date", "date", hidden=True),
+                col("predicted_done", "So far", "money", hidden=True), col("predicted_ahead", "Ahead", "money", hidden=True),
+                col("predicted", "Predicted (Ex. Tax)", "money"),
+            ], _strip(people), subtitle="The Predicted column adds up to the card on the Dashboard."),
+            table("projects", "By project", [
+                col("project", "Project", link="project_link"), col("customer", "Customer", link="customer_link"),
+                col("heads", "People", "int"), col("sow_rows", "Plan rows", "int", hidden=True),
+                col("releasing", "Releasing", "int"),
+                col("predicted_done", "So far", "money"), col("predicted_ahead", "Ahead", "money"),
+                col("predicted", "Predicted (Ex. Tax)", "money"),
+            ], proj_rows),
+        ],
+        "related": [{"metric": "billed", "label": "Revenue — what was actually billed"},
+                    {"metric": "rolloffs", "label": "Roll-offs"}],
+        "notes": ["Predicted = each deployed person's monthly rate (the rate in force that month) × the share of the month "
+                  "they are on the project, up to the earlier of their exit and the planned release date.",
+                  "Milestones and PO billing-plan rows not yet invoiced are added in their planned month.",
+                  "New hires are not assumed. Hours above a normal month, manual invoices and leave / LOP are not in it — "
+                  "so a past month's prediction beside its billed figure shows the gap."]
+                 + _scope_note(customer_id, project_id),
+    }
+
+
 # --------------------------------------------------------------------------- registry
 
 
@@ -1885,7 +2044,7 @@ METRICS = {
     "billed": ("finance", m_billed), "collected": ("finance", m_collected),
     "outstanding": ("finance", m_outstanding), "overdue": ("finance", m_overdue),
     "margin": ("finance", m_margin), "target": ("finance", m_target), "dso": ("finance", m_dso),
-    "po": ("finance", m_po), "ready": ("finance", m_ready),
+    "po": ("finance", m_po), "ready": ("finance", m_ready), "predicted": ("finance", m_predicted),
     # customer
     "customers": ("customer", m_customers), "deployed": ("customer", m_deployed),
     # sales

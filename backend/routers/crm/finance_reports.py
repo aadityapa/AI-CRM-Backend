@@ -392,12 +392,16 @@ def invoice_ledger(
     report = svc.ledger(db, f, group_by=group_by, page=max(page, 1), limit=max(1, min(limit, 500)), export=export)
     cust = db.get(Customer, customer_id) if customer_id else None
     title = f"Customer Ledger — {cust.name}" if cust else "Customer Ledger — all customers"
+    # 16 Dec 2026: the approval switch decides what the file holds and says so.
+    title = f"{title} — {svc.APPROVAL_VIEWS[approved]}"
     stamp = f"{report['window']['from'] or 'start'}_to_{report['window']['to'] or 'today'}"
+    stamp += {True: "_approved", False: "_not-approved", None: ""}[approved]
+    mark = approved is None
     if format == "csv":
-        return Response(content=svc.to_csv(report["rows"]), media_type="text/csv",
+        return Response(content=svc.to_csv(report["rows"], approval_column=mark), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="customer-ledger-{stamp}.csv"'})
     if format == "xlsx":
-        return Response(content=svc.to_xlsx(report, title), headers={
+        return Response(content=svc.to_xlsx(report, title, approval_column=mark), headers={
             "Content-Disposition": f'attachment; filename="customer-ledger-{stamp}.xlsx"'},
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     report["title"] = title

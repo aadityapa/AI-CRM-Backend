@@ -146,7 +146,8 @@ def test_route_keeps_the_ceo_gate():
     src = inspect.getsource(dashboards.ceo_drilldown)
     assert 'role_required("Finance", "Sales", "Sales_Head")' in src
     assert "key not in FINANCE_METRICS and not user.is_admin" in src
-    assert cd.FINANCE_METRICS == {"billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po", "ready"}
+    assert cd.FINANCE_METRICS == {"billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po", "ready",
+                                  "predicted"}
 
 
 def test_billing_tracker_summary_counts_the_same_rows():
@@ -178,7 +179,7 @@ def test_received_and_overdue_pages_carry_no_charts(book):
 def test_every_finance_tile_opens_a_list_that_adds_up_to_it(book):
     """15 Dec 2026 (user ask): clicking a Finance tile shows no graph — just the records
     behind it, and they add up to the tile's figure."""
-    for metric in ("billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po", "ready"):
+    for metric in ("billed", "collected", "outstanding", "overdue", "margin", "target", "dso", "po", "ready", "predicted"):
         assert _page(book, metric)["charts"] == [], metric
     money = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]["money"]
     rec = _page(book, "billed", scope="received")
@@ -201,3 +202,19 @@ def test_ready_to_bill_lists_the_sheets_behind_the_tile(book):
     assert len(rows) == ready["count"]
     assert round(sum(r["amount"] for r in rows), 2) == pytest.approx(ready["amount"], abs=0.05)
     assert all(r["link"].startswith("timesheets/") for r in rows)
+
+
+def test_predicted_lists_the_people_and_projects_behind_the_card(book):
+    """16 Dec 2026 (user ask): the Predicted revenue card opens the projects and people the
+    prediction comes from, and the Predicted column adds up to the dashboard's figure."""
+    data = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]
+    want = round(sum(float(m.get("predicted") or 0) for m in data["monthly"]), 2)
+    page = _page(book, "predicted")
+    people = page["tables"][0]["rows"]
+    projects = page["tables"][1]["rows"]
+    assert page["charts"] == [] and page["title"] == "Predicted revenue"
+    assert round(sum(r["predicted"] for r in people), 2) == pytest.approx(want, abs=0.5)
+    assert round(sum(r["predicted"] for r in projects), 2) == pytest.approx(want, abs=0.5)
+    assert {k["key"]: k for k in page["kpis"]}["predicted"]["value"] == pytest.approx(want, abs=0.5)
+    for r in people:
+        assert r["predicted"] == pytest.approx(r["predicted_done"] + r["predicted_ahead"], abs=0.02)

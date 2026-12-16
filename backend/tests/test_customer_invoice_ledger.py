@@ -76,3 +76,19 @@ def test_the_ledger_lines_tie_up(book):
     assert csv_text.splitlines()[0].startswith("Invoice Date,Invoice No.,Employee")
     assert "Customer" not in csv_text.splitlines()[0] and "Days late" not in csv_text.splitlines()[0]
     assert len(svc.to_xlsx(svc.ledger(s, f, today=TODAY, export=True), "Customer Ledger — VISTEON")) > 2000
+
+
+def test_the_approval_switch_counts_and_marks_the_export():
+    """16 Dec 2026: approved / not approved / all, and an "all" export says which is which."""
+    rows = [
+        {"grand_total": 100.0, "balance": 0.0, "customer_approved": True, "approval_label": "Approved"},
+        {"grand_total": 50.0, "balance": 50.0, "customer_approved": False, "approval_label": "Not approved"},
+    ]
+    s = svc.approval_summary(rows)
+    assert s["all"] == {"invoices": 2, "grand_total": 150.0, "balance": 50.0}
+    assert s["approved"]["invoices"] == 1 and s["not_approved"]["balance"] == 50.0
+    assert svc.export_columns(True)[-1][0] == "approval_label"
+    assert len(svc.export_columns()) == len(svc.COLUMNS)
+    head = svc.to_csv([], approval_column=True).splitlines()[0]
+    assert head.endswith("Customer approval")
+    assert svc.APPROVAL_VIEWS[False].startswith("Invoices NOT")
