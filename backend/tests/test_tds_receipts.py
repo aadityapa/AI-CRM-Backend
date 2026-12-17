@@ -145,3 +145,25 @@ def test_more_than_the_invoices_tds_stays_with_the_customer_as_plus(db):  # noqa
                                           items=[TdsMapItem(invoice_id=inv3.id, amount=Decimal("170"))]), db=db, user=FIN)
     assert res["data"]["amount"] == 170 and res["data"]["unallocated_amount"] == 70
     assert "raised by 20.00" in res["message"]
+
+
+def test_the_extra_tds_is_recorded_against_its_invoice(db):  # noqa: F811
+    """17 Dec 2026 (Finance, screenshot: 17,000 typed on an invoice with less TDS):
+    the extra stays as TDS in plus AND is recorded on that invoice's TDS line, so
+    the entry, the invoice's TDS history and the plus all show where it came from."""
+    from routers.crm.tds_receipts import get_tds_plus
+    from services.finance import serialize_tds_payment
+    cust, inv = _open_invoice(db, "INV-X1", 1000, 180)
+    create_receipt(ReceiptIn(customer_id=cust.id, received_date=date(2026, 10, 1), amount=Decimal("1080"),
+                             invoice_ids=[inv.id], tds=[ReceiptTdsIn(invoice_id=inv.id, tds_rate=Decimal("10"))]),
+                   db=db, user=FIN)
+    res = create_tds_receipt(TdsReceiptIn(customer_id=cust.id, received_date=date(2026, 12, 17), amount=Decimal("500"),
+                                          items=[TdsMapItem(invoice_id=inv.id, amount=Decimal("500"))]),
+                             db=db, user=FIN)
+    alloc = res["data"]["allocations"][0]
+    assert alloc["amount"] == 100 and alloc["extra"] == 400
+    db.refresh(inv)
+    line = [p for p in inv.tds_record.payments if p.tds_receipt_id == res["data"]["id"]][0]
+    assert serialize_tds_payment(line)["extra_amount"] == 400
+    entry = get_tds_plus(cust.id, db=db, user=FIN)["data"]["entries"][0]
+    assert entry["extra_from"] == [{"invoice_id": inv.id, "invoice_number": "INV-X1", "extra": 400.0}]

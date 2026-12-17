@@ -431,6 +431,9 @@ class TdsPayment(Base):
     #: The Received TDS entry this line came from (0155); NULL = marked on the invoice.
     tds_receipt_id = sa.Column(sa.Integer, sa.ForeignKey("tds_receipts.id", ondelete="SET NULL"),
                                nullable=True, index=True)
+    #: TDS typed for this invoice above its TDS (0180): it stayed on the Received
+    #: TDS entry as the customer's TDS in plus — recorded here so the invoice shows it.
+    extra_amount = sa.Column(sa.Numeric(12, 2), nullable=True)
     created_at = sa.Column(sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False)
 
     tds_record = relationship("TdsRecord", back_populates="payments")

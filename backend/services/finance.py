@@ -982,6 +982,9 @@ def serialize_tds_payment(payment: TdsPayment) -> dict:
         "transaction_id": payment.transaction_id,
         "attachment_url": payment.attachment_url,
         "notes": payment.notes,
+        # TDS typed above this invoice's TDS (0180) — kept as the customer's TDS in plus.
+        "extra_amount": _num(getattr(payment, "extra_amount", None)) if getattr(payment, "extra_amount", None) else None,
+        "tds_receipt_id": getattr(payment, "tds_receipt_id", None),
         "created_at": _iso(payment.created_at),
     }
 

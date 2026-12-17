@@ -208,10 +208,13 @@ def _serialize(db: Session, tr: TdsReceipt, customer_name: str | None = None,
     rec_ids = {p.tds_record_id for p in pays}
     recs = {r.id: r for r in db.execute(select(TdsRecord).where(TdsRecord.id.in_(rec_ids))).scalars().all()} if rec_ids else {}
     by_inv: dict[int, Decimal] = {}
+    extra_inv: dict[int, Decimal] = {}
     for p in pays:
         r = recs.get(p.tds_record_id)
         if r is not None:
             by_inv[r.invoice_id] = by_inv.get(r.invoice_id, Decimal("0")) + _d(p.amount)
+            if getattr(p, "extra_amount", None):
+                extra_inv[r.invoice_id] = extra_inv.get(r.invoice_id, Decimal("0")) + _d(p.extra_amount)
     inv_ids = list(by_inv)
     invoices = db.execute(select(Invoice).where(Invoice.id.in_(inv_ids))).scalars().all() if inv_ids else []
     briefs = {b["id"]: b for b in _invoice_brief(db, invoices)}
@@ -253,6 +256,7 @@ def _serialize(db: Session, tr: TdsReceipt, customer_name: str | None = None,
         "allocations": [{
             **{k: v for k, v in (briefs.get(iid) or {}).items() if k != "id"},
             "invoice_id": iid, "amount": float(by_inv[iid]), "booked_here": iid in booked_here,
+            "extra": float(extra_inv.get(iid, 0)),
         } for iid in sorted(by_inv, key=lambda i: ((briefs.get(i) or {}).get("invoice_date") or "", i))],
         "linked_receipts": [{
             "id": rid, "received_date": r.received_date.isoformat() if r.received_date else None,
@@ -340,7 +344,9 @@ def _apply(db: Session, tr: TdsReceipt, invoices: list[Invoice], items: list[Tds
             tr.amount = (_d(tr.amount) + raised).quantize(TWO)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    typed = {it.invoice_id: _d(it.amount) for it in items if it.amount is not None}
     for inv, amt in plan:
+        extra = (typed.get(inv.id, amt) - amt).quantize(TWO)
         rec = inv.tds_record
         if rec is None:
             figures = tds_svc.work_out(inv, amount=amt)
@@ -350,7 +356,8 @@ def _apply(db: Session, tr: TdsReceipt, invoices: list[Invoice], items: list[Tds
         db.add(TdsPayment(tds_record_id=rec.id, payment_date=tr.received_date, amount=amt,
                           transaction_id=(tr.certificate_number or tr.reference_number or None),
                           attachment_url=tr.proof_url, notes=f"From Received TDS #{tr.id}",
-                          tds_receipt_id=tr.id))
+                          tds_receipt_id=tr.id,
+                          extra_amount=(extra if extra > 0 else None)))
         tax.apply_tds_payment(rec, amt)
     tr.unallocated_amount = left
     return plan, left
@@ -421,6 +428,7 @@ def tds_plus(db: Session, customer_id: int) -> dict:
     for r in rows:
         by_branch[r.branch_id or 0] = by_branch.get(r.branch_id or 0, Decimal("0")) + _d(r.unallocated_amount)
     total = sum(by_branch.values(), Decimal("0"))
+    sources = _extra_sources(db, [r.id for r in rows])
     return {
         "customer_id": customer_id,
         "total": float(total),
@@ -429,8 +437,26 @@ def tds_plus(db: Session, customer_id: int) -> dict:
         "entries": [{"id": r.id, "received_date": r.received_date.isoformat() if r.received_date else None,
                      "amount": float(r.amount or 0), "plus": float(r.unallocated_amount or 0),
                      "branch_id": r.branch_id, "branch_name": bn.get(r.branch_id),
-                     "certificate_number": r.certificate_number, "quarter": r.quarter} for r in rows],
+                     "certificate_number": r.certificate_number, "quarter": r.quarter,
+                     "extra_from": sources.get(r.id, [])} for r in rows],
     }
+
+
+def _extra_sources(db: Session, receipt_ids: list[int]) -> dict[int, list[dict]]:
+    """Per Received TDS entry: the invoices whose extra TDS (typed above the
+    invoice's TDS) stayed on it — `[{invoice_id, invoice_number, extra}]`."""
+    if not receipt_ids:
+        return {}
+    rows = db.execute(select(TdsPayment.tds_receipt_id, TdsRecord.invoice_id, Invoice.invoice_number,
+                             TdsPayment.extra_amount)
+                      .join(TdsRecord, TdsRecord.id == TdsPayment.tds_record_id)
+                      .join(Invoice, Invoice.id == TdsRecord.invoice_id)
+                      .where(TdsPayment.tds_receipt_id.in_(receipt_ids), TdsPayment.extra_amount > 0)
+                      .order_by(TdsPayment.id)).all()
+    out: dict[int, list[dict]] = {}
+    for rid, iid, num, extra in rows:
+        out.setdefault(rid, []).append({"invoice_id": iid, "invoice_number": num, "extra": float(extra or 0)})
+    return out
 
 
 @router.get("/plus")
