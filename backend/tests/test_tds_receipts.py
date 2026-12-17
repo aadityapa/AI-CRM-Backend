@@ -16,7 +16,7 @@ from tests.test_customer_receipts import FIN, _open_invoice, db  # noqa: F401 �
 from routers.crm.customer_receipts import AllocateItemIn, ReceiptIn, ReceiptTdsIn, create_receipt
 from routers.crm.tds_receipts import (
     TdsAllocateIn, TdsMapItem, TdsReceiptIn, allocate_tds_receipt, create_tds_receipt,
-    delete_tds_receipt, invoice_options, list_tds_receipts, plan_tds, unmap_tds_invoice,
+    delete_tds_receipt, invoice_options, list_tds_receipts, plan_tds, plan_tds_plus, unmap_tds_invoice,
 )
 
 
@@ -62,12 +62,18 @@ def test_an_invoice_with_no_tds_is_booked_by_the_mapping_and_unmapping_removes_i
     assert inv.tds_record is None and float(inv.balance_amount) == 1180
 
 
-def test_plan_refuses_more_than_pending_or_left(db):  # noqa: F811
+def test_plan_refuses_more_than_left_and_keeps_the_rest_as_plus(db):  # noqa: F811
     cust, inv = _open_invoice(db, "INV-R3", 1000, 180)
     with pytest.raises(ValueError):
         plan_tds(Decimal("50"), [(inv, Decimal("60"))])
+    # 17 Dec 2026: more than the invoice can take is no longer refused — the
+    # invoice takes its open balance (no TDS booked), the rest stays as plus.
+    plan, left, plus = plan_tds_plus(Decimal("5000"), [(inv, Decimal("2000"))])
+    assert float(plan[0][1]) == 1180 and float(plus) == 820 and float(left) == 3820
+    # Two typed rows may not add up to more than the credit, plus included.
+    _, inv2 = _open_invoice(db, "INV-R3B", 1000, 180)
     with pytest.raises(ValueError):
-        plan_tds(Decimal("5000"), [(inv, Decimal("2000"))])
+        plan_tds_plus(Decimal("2000"), [(inv, Decimal("1500")), (inv2, Decimal("600"))])
     plan, left = plan_tds(Decimal("500"), [(inv, None)])
     assert float(plan[0][1]) == 100 and float(left) == 400
     assert list_tds_receipts(customer_id=cust.id, p=_pp(), db=db, user=FIN)["meta"]["total_received"] == 0
@@ -107,3 +113,28 @@ def test_bulk_settle_in_full(db):  # noqa: F811
     assert out["settled"] == ["INV-S1"] and out["skipped"][0]["invoice_number"] == "INV-S2"
     db.refresh(a)
     assert float(a.balance_amount) == 0
+
+
+def test_more_than_the_invoices_tds_stays_with_the_customer_as_plus(db):  # noqa: F811
+    """17 Dec 2026 (Finance, screenshot): an invoice with TDS 100 pending gets
+    500 typed — 100 settles its TDS, 400 stays with the customer as TDS in plus
+    (shown branch-wise) and can be mapped to another invoice later."""
+    from routers.crm.tds_receipts import get_tds_plus
+    cust, inv = _open_invoice(db, "INV-R7", 1000, 180)
+    create_receipt(ReceiptIn(customer_id=cust.id, received_date=date(2026, 10, 1), amount=Decimal("1080"),
+                             invoice_ids=[inv.id], tds=[ReceiptTdsIn(invoice_id=inv.id, tds_rate=Decimal("10"))]),
+                   db=db, user=FIN)
+    res = create_tds_receipt(TdsReceiptIn(customer_id=cust.id, received_date=date(2026, 12, 17), amount=Decimal("500"),
+                                          items=[TdsMapItem(invoice_id=inv.id, amount=Decimal("500"))]),
+                             db=db, user=FIN)
+    db.refresh(inv)
+    assert float(inv.tds_record.tds_balance) == 0 and res["data"]["unallocated_amount"] == 400
+    assert "400.00 more than the invoices' TDS stays with" in res["message"]
+    plus = get_tds_plus(cust.id, db=db, user=FIN)["data"]
+    assert plus["total"] == 400 and plus["entries"][0]["plus"] == 400
+    meta = list_tds_receipts(customer_id=cust.id, p=_pp(), db=db, user=FIN)["meta"]
+    assert meta["plus_total"] == 400
+    # Still more than the credit itself is refused.
+    with pytest.raises(HTTPException):
+        create_tds_receipt(TdsReceiptIn(customer_id=cust.id, received_date=date(2026, 12, 17), amount=Decimal("50"),
+                                        items=[TdsMapItem(invoice_id=inv.id, amount=Decimal("60"))]), db=db, user=FIN)

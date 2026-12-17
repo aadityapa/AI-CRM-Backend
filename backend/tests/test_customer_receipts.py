@@ -328,7 +328,7 @@ def test_receivables_say_how_late_the_money_is_and_leave_proformas_out(db):
                 payment_status="Unpaid"),
     ])
     db.commit()
-    data = receivables(as_of=date(2026, 10, 19), db=db, user=FIN)["data"]
+    data = receivables(request=None, as_of=date(2026, 10, 19), db=db, user=FIN)["data"]
     row = data["customers"][0]
     assert row["invoice_count"] == 2 and row["outstanding"] == 150
     assert row["not_due"] == 100 and row["late_61_90"] == 50 and row["overdue"] == 50
@@ -418,7 +418,7 @@ def test_ledger_lists_po_only_invoices_and_every_line_opens_its_invoice(db):
                 sub_total=50, tax_amount=0, grand_total=50, paid_amount=0, balance_amount=50,
                 payment_status="Unpaid")
     db.add_all([a, b]); db.commit()
-    data = customer_ledger(customer_id=cust.id, date_from=None, date_to=None, db=db, user=FIN)["data"]
+    data = customer_ledger(request=None, customer_id=cust.id, date_from=None, date_to=None, db=db, user=FIN)["data"]
     by_ref = {e["ref"]: e for e in data["entries"]}
     assert set(by_ref) == {"INV-A", "INV-B"}
     assert by_ref["INV-A"]["invoice_id"] == a.id and by_ref["INV-B"]["invoice_id"] == b.id

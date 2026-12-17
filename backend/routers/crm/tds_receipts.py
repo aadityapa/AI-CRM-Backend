@@ -23,6 +23,7 @@ Endpoints (enveloped; read = the Received Amount gate, write = Finance):
   GET    /api/tds-receipts                          list (customer_id · branch_id · from / to · search)
   GET    /api/tds-receipts/invoice-options          invoices of a customer whose TDS can be mapped
   GET    /api/tds-receipts/receipt-options          the customer's received amounts, to link one
+  GET    /api/tds-receipts/plus?customer_id=        the customer's TDS in plus (on no invoice), branch-wise
   GET    /api/tds-receipts/{id}
   POST   /api/tds-receipts                          record (+ map at once with `items`)
   PUT    /api/tds-receipts/{id}                     edit (amount never below what is mapped)
@@ -131,37 +132,61 @@ def cap_for(invoice) -> Decimal:
     return max(_d(invoice.balance_amount), Decimal("0"))
 
 
-def plan_tds(available, items: list[tuple[object, Decimal | None]]) -> tuple[list[tuple[object, Decimal]], Decimal]:
-    """(invoice, amount) to mark received, and what is left (PURE, tested).
-    Typed amounts first (each ≤ `cap_for`), then the rest oldest first, each
-    taking `open_tds`. ValueError with the reason."""
+def plan_tds_plus(available, items: list[tuple[object, Decimal | None]]
+                  ) -> tuple[list[tuple[object, Decimal]], Decimal, Decimal]:
+    """(invoice, amount) to mark received, what is left, and the TDS in plus
+    (PURE, tested).
+
+    Typed amounts first: each typed figure comes out of this TDS credit, the
+    invoice takes up to `cap_for` (the TDS pending on it, or its open balance
+    when no TDS is booked), and anything typed above that stays on the credit
+    as **TDS in plus** for the customer (17 Dec 2026, Finance ask — it used to
+    be refused). The rest is mapped oldest first, each taking `open_tds`.
+    ValueError only when the typed figures add up to more than the credit."""
     left = _d(available)
+    plus = Decimal("0")
     out: dict[int, Decimal] = {}
     for inv, amt in items:
         if amt is None:
             continue
         amt = _d(amt)
-        num = getattr(inv, "invoice_number", None) or f"#{inv.id}"
-        cap = cap_for(inv)
-        if amt > cap:
-            what = "the TDS pending on it" if getattr(inv, "tds_record", None) is not None else "its open balance"
-            raise ValueError(f"{float(amt):,.2f} on {num} is more than {what} ({float(cap):,.2f})")
-        if amt > left:
-            raise ValueError(f"Only {float(left):,.2f} of this TDS is left to map")
-        out[inv.id] = amt
-        left = (left - amt).quantize(TWO)
+        spare = (left - plus).quantize(TWO)   # the plus set aside above is spoken for
+        if amt > spare:
+            raise ValueError(f"Only {float(spare):,.2f} of this TDS is left to map")
+        take = min(amt, cap_for(inv))
+        out[inv.id] = take
+        plus = (plus + amt - take).quantize(TWO)
+        left = (left - take).quantize(TWO)
+    # What was typed above an invoice's TDS is not mapped, so it may not be
+    # handed to the untyped invoices below: it stays as TDS in plus.
+    spare = (left - plus).quantize(TWO)
     auto = sorted([inv for inv, a in items if a is None],
                   key=lambda i: (getattr(i, "invoice_date", None) or date.min, i.id))
     for inv in auto:
-        if left <= 0:
+        if spare <= 0:
             break
-        take = min(open_tds(inv), left)
+        take = min(open_tds(inv), spare)
         if take > 0:
             out[inv.id] = take
+            spare = (spare - take).quantize(TWO)
             left = (left - take).quantize(TWO)
     by_id = {inv.id: inv for inv, _ in items}
     ordered = sorted(out.items(), key=lambda kv: (getattr(by_id[kv[0]], "invoice_date", None) or date.min, kv[0]))
-    return [(by_id[i], a) for i, a in ordered if a > 0], left
+    return [(by_id[i], a) for i, a in ordered if a > 0], left, plus
+
+
+def plan_tds(available, items: list[tuple[object, Decimal | None]]) -> tuple[list[tuple[object, Decimal]], Decimal]:
+    """`plan_tds_plus` without the plus figure (older callers)."""
+    plan, left, _ = plan_tds_plus(available, items)
+    return plan, left
+
+
+def plus_words(amount, customer_name: str | None) -> str:
+    """The message part for TDS typed above an invoice's TDS (PURE)."""
+    amt = _d(amount)
+    if amt <= 0:
+        return ""
+    return f" — {float(amt):,.2f} more than the invoices' TDS stays with {customer_name or 'the customer'} as TDS in plus"
 
 
 # ---------------------------------------------------------------------------
@@ -296,10 +321,15 @@ def _infer_branch(db: Session, invoices: list[Invoice]) -> int | None:
 
 
 def _apply(db: Session, tr: TdsReceipt, invoices: list[Invoice], items: list[TdsMapItem],
-           user: CurrentUser) -> tuple[list[tuple[Invoice, Decimal]], Decimal]:
+           user: CurrentUser, out: dict | None = None) -> tuple[list[tuple[Invoice, Decimal]], Decimal]:
+    """Map this credit onto the invoices; `out["plus"]` = TDS typed above the
+    invoices' TDS, which stays on the credit (TDS in plus)."""
     by_id = {i.id: i for i in invoices}
     try:
-        plan, left = plan_tds(_d(tr.unallocated_amount), [(by_id[it.invoice_id], it.amount) for it in items])
+        plan, left, plus = plan_tds_plus(_d(tr.unallocated_amount),
+                                         [(by_id[it.invoice_id], it.amount) for it in items])
+        if out is not None:
+            out["plus"] = plus
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     for inv, amt in plan:
@@ -370,6 +400,39 @@ def invoice_options(customer_id: int, branch_id: int | None = None,
         "default_tds_rate": float(tax.default_tds_rate())})
 
 
+def tds_plus(db: Session, customer_id: int) -> dict:
+    """The customer's TDS in plus: what its Received TDS entries hold that is
+    on no invoice (typed above an invoice's TDS, or simply not mapped yet),
+    branch by branch, with the entries — Finance decides to use it or not."""
+    rows = db.execute(select(TdsReceipt).where(TdsReceipt.customer_id == customer_id,
+                                               TdsReceipt.unallocated_amount > 0)
+                      .order_by(TdsReceipt.received_date.desc(), TdsReceipt.id.desc())).scalars().all()
+    bn = dict(db.execute(select(CustomerBranch.id, CustomerBranch.branch_name).where(
+        CustomerBranch.customer_id == customer_id)).all())
+    by_branch: dict[int, Decimal] = {}
+    for r in rows:
+        by_branch[r.branch_id or 0] = by_branch.get(r.branch_id or 0, Decimal("0")) + _d(r.unallocated_amount)
+    total = sum(by_branch.values(), Decimal("0"))
+    return {
+        "customer_id": customer_id,
+        "total": float(total),
+        "by_branch": [{"branch_id": bid or None, "branch_name": bn.get(bid) if bid else None, "amount": float(a)}
+                      for bid, a in sorted(by_branch.items(), key=lambda kv: (kv[0] == 0, bn.get(kv[0]) or ""))],
+        "entries": [{"id": r.id, "received_date": r.received_date.isoformat() if r.received_date else None,
+                     "amount": float(r.amount or 0), "plus": float(r.unallocated_amount or 0),
+                     "branch_id": r.branch_id, "branch_name": bn.get(r.branch_id),
+                     "certificate_number": r.certificate_number, "quarter": r.quarter} for r in rows],
+    }
+
+
+@router.get("/plus")
+def get_tds_plus(customer_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(RC_READ)):
+    """GET /api/tds-receipts/plus?customer_id= — the customer's TDS in plus."""
+    if db.get(Customer, customer_id) is None:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    return envelope(tds_plus(db, customer_id), message="TDS in plus")
+
+
 @router.get("/receipt-options")
 def receipt_options(customer_id: int, db: Session = Depends(get_crm_db),
                     user: CurrentUser = Depends(RC_READ)):
@@ -429,10 +492,23 @@ def list_tds_receipts(customer_id: int | None = None, branch_id: int | None = No
     tot = select(func.coalesce(func.sum(TdsReceipt.amount), 0), func.coalesce(func.sum(TdsReceipt.unallocated_amount), 0))
     if customer_id is not None:
         tot = tot.where(TdsReceipt.customer_id == customer_id)
+    if branch_id is not None:
+        tot = tot.where(TdsReceipt.branch_id.is_(None) if branch_id == 0 else TdsReceipt.branch_id == branch_id)
     total, unmapped = db.execute(tot).one()
+    extra: dict = {}
+    if customer_id is not None:
+        plus = tds_plus(db, customer_id)
+        got = {b["branch_id"] or 0: b["amount"] for b in plus["by_branch"]}
+        extra["branches"] = [{"id": b.id, "name": b.branch_name, "plus": got.get(b.id, 0.0)}
+                             for b in db.execute(select(CustomerBranch.id, CustomerBranch.branch_name)
+                                                 .where(CustomerBranch.customer_id == customer_id)
+                                                 .order_by(CustomerBranch.branch_name)).all()]
+        extra["no_branch_plus"] = got.get(0, 0.0)
+        extra["plus_total"] = plus["total"]
     return envelope(data=[_serialize(db, r, names.get(r.customer_id), bnames.get(r.branch_id)) for r in items],
                     message="Received TDS",
-                    meta={**(meta or {}), "total_received": float(total or 0), "total_unmapped": float(unmapped or 0)})
+                    meta={**(meta or {}), "total_received": float(total or 0), "total_unmapped": float(unmapped or 0),
+                          **extra})
 
 
 @router.get("/{tr_id}")
@@ -482,15 +558,18 @@ def create_tds_receipt(body: TdsReceiptIn, db: Session = Depends(get_crm_db),
     db.add(tr)
     db.flush()
     plan, left = ([], _d(body.amount))
+    got: dict = {}
     if invoices:
-        plan, left = _apply(db, tr, invoices, body.items, user)
+        plan, left = _apply(db, tr, invoices, body.items, user, out=got)
     db.commit()
     db.refresh(tr)
     msg = f"Received TDS {float(tr.amount):,.2f} recorded"
     if plan:
         msg += f" — mapped to {len(plan)} invoice(s)"
-    if left > 0:
-        msg += f", {float(left):,.2f} not mapped yet"
+    plus = _d(got.get("plus"))
+    msg += plus_words(plus, customer.name)
+    if left - plus > 0:
+        msg += f", {float(left - plus):,.2f} not mapped yet"
     return envelope(_payload(db, tr), message=msg)
 
 
@@ -550,7 +629,8 @@ def allocate_tds_receipt(tr_id: int, body: TdsAllocateIn, db: Session = Depends(
     if branch_id is None:
         branch_id = _infer_branch(db, invoices)
     tr.branch_id = branch_id
-    plan, left = _apply(db, tr, invoices, body.items, user)
+    got: dict = {}
+    plan, left = _apply(db, tr, invoices, body.items, user, out=got)
     if not plan:
         db.rollback()
         raise HTTPException(status_code=400,
@@ -559,7 +639,13 @@ def allocate_tds_receipt(tr_id: int, body: TdsAllocateIn, db: Session = Depends(
     db.refresh(tr)
     applied = sum((a for _, a in plan), Decimal("0"))
     msg = f"Mapped TDS {float(applied):,.2f} to {len(plan)} invoice(s)"
-    msg += f" — {float(left):,.2f} not mapped yet" if left > 0 else " — all of it mapped"
+    plus = _d(got.get("plus"))
+    if plus > 0:
+        msg += plus_words(plus, getattr(db.get(Customer, tr.customer_id), "name", None))
+    elif left > 0:
+        msg += f" — {float(left):,.2f} not mapped yet"
+    else:
+        msg += " — all of it mapped"
     return envelope(_payload(db, tr), message=msg)
 
 

@@ -65,7 +65,7 @@ def test_the_ledger_shows_the_adjustment_and_closes_at_zero(db):  # noqa: F811
 
     cust, inv = _partly_paid(db, "KRNX-S3", "117900")
     settle_invoice_in_full(inv.id, SettleIn(reason="Rounding difference on the payment"), db=db, user=FIN)
-    led = customer_ledger(customer_id=cust.id, db=db, user=FIN)["data"]
+    led = customer_ledger(request=None, customer_id=cust.id, db=db, user=FIN)["data"]
     assert [e["type"] for e in led["entries"]] == ["Invoice", "Payment", "Adjustment"]
     assert led["closing_balance"] == 0
 

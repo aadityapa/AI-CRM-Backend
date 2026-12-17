@@ -110,7 +110,7 @@ def test_pure_rules():
 
 def test_ledger_is_branch_wise(book):
     s, cust, pune, blr = book
-    all_ = customer_ledger(customer_id=cust.id, db=s, user=FIN)["data"]
+    all_ = customer_ledger(request=None, customer_id=cust.id, db=s, user=FIN)["data"]
     refs = {e["ref"]: e for e in all_["entries"]}
     assert refs["INV-P"]["branch_name"] == "Pune" and refs["INV-N"]["branch_id"] is None
     # Money on account is a credit on the statement, under the branch that paid.
@@ -121,22 +121,22 @@ def test_ledger_is_branch_wise(book):
     assert summary["Pune"]["balance"] == 60_000 and summary["Bengaluru"]["balance"] == 45_000
     assert summary["No branch on record"]["balance"] == 20_000
 
-    pune_only = customer_ledger(customer_id=cust.id, branch_id=pune.id, db=s, user=FIN)["data"]
+    pune_only = customer_ledger(request=None, customer_id=cust.id, branch_id=pune.id, db=s, user=FIN)["data"]
     assert [e["type"] for e in pune_only["entries"]] == ["Invoice", "Payment"]
     assert pune_only["closing_balance"] == 60_000 and pune_only["branch_name"] == "Pune"
-    none_only = customer_ledger(customer_id=cust.id, branch_id=0, db=s, user=FIN)["data"]
+    none_only = customer_ledger(request=None, customer_id=cust.id, branch_id=0, db=s, user=FIN)["data"]
     assert [e["ref"] for e in none_only["entries"]] == ["INV-N"]
     with pytest.raises(HTTPException):
-        customer_ledger(customer_id=cust.id, branch_id=9999, db=s, user=FIN)
+        customer_ledger(request=None, customer_id=cust.id, branch_id=9999, db=s, user=FIN)
 
 
 def test_receivables_split_by_branch(book):
     s, cust, pune, blr = book
-    data = receivables(as_of=TODAY, db=s, user=FIN)["data"]
+    data = receivables(request=None, as_of=TODAY, db=s, user=FIN)["data"]
     row = data["customers"][0]
     by = {b["branch_name"]: b["outstanding"] for b in row["branches"]}
     assert by == {"Pune": 60_000, "Bengaluru": 50_000, "No branch on record": 20_000}
-    only = receivables(as_of=TODAY, customer_id=cust.id, branch_id=blr.id, db=s, user=FIN)["data"]
+    only = receivables(request=None, as_of=TODAY, customer_id=cust.id, branch_id=blr.id, db=s, user=FIN)["data"]
     assert only["totals"]["outstanding"] == 50_000
     assert [i["invoice_number"] for i in only["customers"][0]["open_invoices"]] == ["INV-B"]
 
