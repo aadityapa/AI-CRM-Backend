@@ -73,12 +73,38 @@ def tds_amount(sub_total, rate=None) -> Decimal:
 
 # --- Balance recomputation (pure; models passed in, caller commits) ---
 
+def drop_stale_settlement(invoice) -> bool:
+    """A "Settle in full" adjustment that no longer closes the invoice (17 Dec 2026).
+
+    A settlement is the small balance left on a partly paid invoice at the time
+    (0154). When the cash or TDS it went with is taken away later (unmapped,
+    reversed, receipt deleted) the adjustment stays behind and keeps knocking
+    that amount off the invoice — KRSW26-27-5-VTK read an open balance of
+    ₹1,76,320 on a ₹1,79,360 invoice with no money in. A settlement only stands
+    while it leaves nothing to pay; once the invoice is open again it is
+    cleared, so the balance is the invoice total less the money really in.
+    Returns True when it cleared one. PURE (no DB)."""
+    adj = _d(getattr(invoice, "settled_adjustment", 0))
+    if adj <= 0:
+        return False
+    left = _d(invoice.grand_total) - _d(invoice.paid_amount) - _d(getattr(invoice, "tds_deducted", 0)) - adj
+    if left <= Decimal("0.005"):
+        return False
+    invoice.settled_adjustment = Decimal("0")
+    for name in ("settled_reason", "settled_by", "settled_at"):
+        if hasattr(invoice, name):
+            setattr(invoice, name, None)
+    return True
+
+
 def refresh_invoice_balance(invoice) -> None:
     """balance = grand_total − paid − TDS the customer withheld (16 Oct 2026).
 
     TDS settles the invoice beside the cash: an invoice paid net of TDS reads
     Paid, and the TDS itself is followed on its TdsRecord ("pending from
-    client" until the Form 16A is in)."""
+    client" until the Form 16A is in). A settlement left behind by money
+    taken away later is cleared first (`drop_stale_settlement`)."""
+    drop_stale_settlement(invoice)
     paid = _d(invoice.paid_amount)
     tds = _d(getattr(invoice, "tds_deducted", 0))
     # Settled in full by Finance / Admin (0154) — an adjustment, not cash.

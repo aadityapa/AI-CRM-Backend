@@ -404,6 +404,7 @@ def apply_round_off(invoice: Invoice, enabled: bool) -> None:
             invoice.round_off = None
             grand_total = exact
     invoice.grand_total = grand_total
+    tax.drop_stale_settlement(invoice)  # 17 Dec 2026
     paid = Decimal(str(invoice.paid_amount or 0))
     # TDS the customer withheld settles the invoice too (0136).
     tds = Decimal(str(getattr(invoice, "tds_deducted", 0) or 0))
