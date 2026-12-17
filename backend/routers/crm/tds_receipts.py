@@ -133,7 +133,7 @@ def cap_for(invoice) -> Decimal:
 
 
 def plan_tds_plus(available, items: list[tuple[object, Decimal | None]]
-                  ) -> tuple[list[tuple[object, Decimal]], Decimal, Decimal]:
+                  ) -> tuple[list[tuple[object, Decimal]], Decimal, Decimal, Decimal]:
     """(invoice, amount) to mark received, what is left, and the TDS in plus
     (PURE, tested).
 
@@ -142,9 +142,13 @@ def plan_tds_plus(available, items: list[tuple[object, Decimal | None]]
     when no TDS is booked), and anything typed above that stays on the credit
     as **TDS in plus** for the customer (17 Dec 2026, Finance ask — it used to
     be refused). The rest is mapped oldest first, each taking `open_tds`.
-    ValueError only when the typed figures add up to more than the credit."""
+    Whatever TDS is typed is accepted (17 Dec 2026, later): when the typed
+    figures come to more than the credit, the credit grows by the difference
+    (`raised`, the 4th value) — the TDS the customer deducted is what Finance
+    typed. Returns (plan, left, plus, raised)."""
     left = _d(available)
     plus = Decimal("0")
+    raised = Decimal("0")
     out: dict[int, Decimal] = {}
     for inv, amt in items:
         if amt is None:
@@ -152,7 +156,8 @@ def plan_tds_plus(available, items: list[tuple[object, Decimal | None]]
         amt = _d(amt)
         spare = (left - plus).quantize(TWO)   # the plus set aside above is spoken for
         if amt > spare:
-            raise ValueError(f"Only {float(spare):,.2f} of this TDS is left to map")
+            raised = (raised + amt - spare).quantize(TWO)
+            left = (left + amt - spare).quantize(TWO)
         take = min(amt, cap_for(inv))
         out[inv.id] = take
         plus = (plus + amt - take).quantize(TWO)
@@ -172,12 +177,12 @@ def plan_tds_plus(available, items: list[tuple[object, Decimal | None]]
             left = (left - take).quantize(TWO)
     by_id = {inv.id: inv for inv, _ in items}
     ordered = sorted(out.items(), key=lambda kv: (getattr(by_id[kv[0]], "invoice_date", None) or date.min, kv[0]))
-    return [(by_id[i], a) for i, a in ordered if a > 0], left, plus
+    return [(by_id[i], a) for i, a in ordered if a > 0], left, plus, raised
 
 
 def plan_tds(available, items: list[tuple[object, Decimal | None]]) -> tuple[list[tuple[object, Decimal]], Decimal]:
     """`plan_tds_plus` without the plus figure (older callers)."""
-    plan, left, _ = plan_tds_plus(available, items)
+    plan, left, _, _ = plan_tds_plus(available, items)
     return plan, left
 
 
@@ -326,10 +331,13 @@ def _apply(db: Session, tr: TdsReceipt, invoices: list[Invoice], items: list[Tds
     invoices' TDS, which stays on the credit (TDS in plus)."""
     by_id = {i.id: i for i in invoices}
     try:
-        plan, left, plus = plan_tds_plus(_d(tr.unallocated_amount),
-                                         [(by_id[it.invoice_id], it.amount) for it in items])
+        plan, left, plus, raised = plan_tds_plus(_d(tr.unallocated_amount),
+                                                 [(by_id[it.invoice_id], it.amount) for it in items])
         if out is not None:
             out["plus"] = plus
+            out["raised"] = raised
+        if raised > 0:   # whatever TDS was typed is accepted: the credit grows to it
+            tr.amount = (_d(tr.amount) + raised).quantize(TWO)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     for inv, amt in plan:
@@ -567,6 +575,10 @@ def create_tds_receipt(body: TdsReceiptIn, db: Session = Depends(get_crm_db),
     if plan:
         msg += f" — mapped to {len(plan)} invoice(s)"
     plus = _d(got.get("plus"))
+    if _d(got.get("raised")) > 0:
+        msg = f"Received TDS {float(tr.amount):,.2f} recorded (raised by {float(_d(got.get('raised'))):,.2f} to what was typed on the invoices)"
+        if plan:
+            msg += f" — mapped to {len(plan)} invoice(s)"
     msg += plus_words(plus, customer.name)
     if left - plus > 0:
         msg += f", {float(left - plus):,.2f} not mapped yet"
@@ -640,6 +652,8 @@ def allocate_tds_receipt(tr_id: int, body: TdsAllocateIn, db: Session = Depends(
     applied = sum((a for _, a in plan), Decimal("0"))
     msg = f"Mapped TDS {float(applied):,.2f} to {len(plan)} invoice(s)"
     plus = _d(got.get("plus"))
+    if _d(got.get("raised")) > 0:
+        msg += f" — this TDS raised by {float(_d(got.get('raised'))):,.2f} to {float(_d(tr.amount)):,.2f} (what was typed)"
     if plus > 0:
         msg += plus_words(plus, getattr(db.get(Customer, tr.customer_id), "name", None))
     elif left > 0:

@@ -64,16 +64,17 @@ def test_an_invoice_with_no_tds_is_booked_by_the_mapping_and_unmapping_removes_i
 
 def test_plan_refuses_more_than_left_and_keeps_the_rest_as_plus(db):  # noqa: F811
     cust, inv = _open_invoice(db, "INV-R3", 1000, 180)
-    with pytest.raises(ValueError):
-        plan_tds(Decimal("50"), [(inv, Decimal("60"))])
+    # 17 Dec 2026 (later): whatever TDS is typed is accepted — the credit grows to it.
+    plan, left, plus, raised = plan_tds_plus(Decimal("50"), [(inv, Decimal("60"))])
+    assert float(plan[0][1]) == 60 and float(raised) == 10 and float(left) == 0 and float(plus) == 0
     # 17 Dec 2026: more than the invoice can take is no longer refused — the
     # invoice takes its open balance (no TDS booked), the rest stays as plus.
-    plan, left, plus = plan_tds_plus(Decimal("5000"), [(inv, Decimal("2000"))])
+    plan, left, plus, _ = plan_tds_plus(Decimal("5000"), [(inv, Decimal("2000"))])
     assert float(plan[0][1]) == 1180 and float(plus) == 820 and float(left) == 3820
-    # Two typed rows may not add up to more than the credit, plus included.
+    # Two typed rows that come to more than the credit (plus included) raise the credit.
     _, inv2 = _open_invoice(db, "INV-R3B", 1000, 180)
-    with pytest.raises(ValueError):
-        plan_tds_plus(Decimal("2000"), [(inv, Decimal("1500")), (inv2, Decimal("600"))])
+    plan, left, plus, raised = plan_tds_plus(Decimal("2000"), [(inv, Decimal("1500")), (inv2, Decimal("600"))])
+    assert float(raised) == 100 and float(plus) == 320 and float(left) == 320
     plan, left = plan_tds(Decimal("500"), [(inv, None)])
     assert float(plan[0][1]) == 100 and float(left) == 400
     assert list_tds_receipts(customer_id=cust.id, p=_pp(), db=db, user=FIN)["meta"]["total_received"] == 0
@@ -134,7 +135,13 @@ def test_more_than_the_invoices_tds_stays_with_the_customer_as_plus(db):  # noqa
     assert plus["total"] == 400 and plus["entries"][0]["plus"] == 400
     meta = list_tds_receipts(customer_id=cust.id, p=_pp(), db=db, user=FIN)["meta"]
     assert meta["plus_total"] == 400
-    # Still more than the credit itself is refused.
-    with pytest.raises(HTTPException):
-        create_tds_receipt(TdsReceiptIn(customer_id=cust.id, received_date=date(2026, 12, 17), amount=Decimal("50"),
-                                        items=[TdsMapItem(invoice_id=inv.id, amount=Decimal("60"))]), db=db, user=FIN)
+    # 17 Dec 2026 (later, screenshot): TDS 15,000 entered, 17,000 typed on an invoice with
+    # less pending — accepted: the credit becomes 17,000, the invoice's TDS settles, the rest is plus.
+    _, inv3 = _open_invoice(db, "INV-R8", 1000, 180)
+    create_receipt(ReceiptIn(customer_id=cust.id, received_date=date(2026, 10, 1), amount=Decimal("1080"),
+                             invoice_ids=[inv3.id], tds=[ReceiptTdsIn(invoice_id=inv3.id, tds_rate=Decimal("10"))]),
+                   db=db, user=FIN)
+    res = create_tds_receipt(TdsReceiptIn(customer_id=cust.id, received_date=date(2026, 12, 17), amount=Decimal("150"),
+                                          items=[TdsMapItem(invoice_id=inv3.id, amount=Decimal("170"))]), db=db, user=FIN)
+    assert res["data"]["amount"] == 170 and res["data"]["unallocated_amount"] == 70
+    assert "raised by 20.00" in res["message"]
