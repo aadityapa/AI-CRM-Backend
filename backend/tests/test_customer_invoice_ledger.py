@@ -92,3 +92,17 @@ def test_the_approval_switch_counts_and_marks_the_export():
     head = svc.to_csv([], approval_column=True).splitlines()[0]
     assert head.endswith("Customer approval")
     assert svc.APPROVAL_VIEWS[False].startswith("Invoices NOT")
+
+
+def test_tds_closing_is_opening_plus_deducted_less_received():
+    """17 Dec 2026 — TDS closing (pending from client) as Finance reads it."""
+    from services.customer_invoice_ledger import opening_balance, tds_closing, totals
+    def row(tds, got, status="paid_tds_pending"):
+        return {"grand_total": 0, "balance": 0, "tds_deducted": tds, "tds_received": got,
+                "tds_pending": tds - got, "status_key": status}
+    op = opening_balance([row(1000, 400)])
+    assert op["tds_pending"] == 600
+    tc = tds_closing(op, totals([row(2000, 0), row(500, 500)]))
+    assert tc == {"opening_pending": 600, "deducted": 2500, "received": 500, "closing_pending": 2600}
+    assert tds_closing(op, totals([row(2000, 0)]), with_opening=False)["closing_pending"] == 2000
+

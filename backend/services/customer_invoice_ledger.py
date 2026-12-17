@@ -407,7 +407,22 @@ def opening_balance(before_rows: list[dict]) -> dict:
     """What was still open on invoices dated before the window. PURE."""
     return {"invoices": len(before_rows),
             "billed": round(sum(r["grand_total"] for r in before_rows), 2),
-            "balance": round(sum(r["balance"] for r in before_rows), 2)}
+            "balance": round(sum(r["balance"] for r in before_rows), 2),
+            # TDS still pending from the client on those earlier invoices (17 Dec 2026).
+            "tds_pending": round(sum(float(r.get("tds_pending") or 0) for r in before_rows), 2)}
+
+
+def tds_closing(opening: dict, tot: dict, with_opening: bool = True) -> dict:
+    """TDS the way Finance reads its "TDS receivable" account (17 Dec 2026). PURE.
+
+    Opening TDS pending from the client (earlier invoices) + TDS deducted on the
+    invoices shown − TDS received (Form 16A / 26AS) on them = closing TDS still
+    pending from the client. As with the balance, money is as of today."""
+    opening_pending = round(float(opening.get("tds_pending") or 0), 2) if with_opening else 0.0
+    deducted = round(float(tot.get("tds_deducted") or 0), 2)
+    received = round(float(tot.get("tds_received") or 0), 2)
+    return {"opening_pending": opening_pending, "deducted": deducted, "received": received,
+            "closing_pending": round(opening_pending + deducted - received, 2)}
 
 
 def options_of(rows: list[dict]) -> dict:
@@ -471,6 +486,7 @@ def ledger(db: Session, f: LedgerFilters, *, today: date | None = None, group_by
     out = {
         "window": {"from": _iso(f.date_from), "to": _iso(f.date_to), "as_of": today.isoformat()},
         "opening": opening, "totals": tot, "closing_balance": closing,
+        "tds_closing": tds_closing(opening, tot, with_opening=bool(f.date_from)),
         "options": options, "columns": [{"key": k, "label": l, "money": m} for k, l, m in COLUMNS],
         "all_count": len(lines), "approval": approval, "approved_view": f.approved,
     }
@@ -541,8 +557,9 @@ def to_xlsx(report: dict, title: str, approval_column: bool = False) -> bytes:
         return [values.get(k, "") for k in keys]
 
     op = report["opening"]
+    tc = report.get("tds_closing") or tds_closing(op, report["totals"])
     ws.append(at({"invoice_number": "Opening balance", "employee": f"{op['invoices']} earlier invoices",
-                  "balance": op["balance"]}))
+                  "tds_pending": tc["opening_pending"], "balance": op["balance"]}))
     ws[ws.max_row][1].font = bold
     for r in report["rows"]:
         line = []
@@ -557,7 +574,13 @@ def to_xlsx(report: dict, title: str, approval_column: bool = False) -> bytes:
                   "invoice_number": "Total", "employee": f"{t['invoices']} invoices"}))
     for c in ws[ws.max_row]:
         c.font = bold
-    ws.append(at({"invoice_number": "Closing balance", "balance": report["closing_balance"]}))
+    ws.append(at({"invoice_number": "TDS closing", "employee": "Pending from client",
+                  "month_label": "Opening + TDS − received (16A)",
+                  "tds_deducted": tc["deducted"], "tds_received": tc["received"],
+                  "tds_pending": tc["closing_pending"]}))
+    ws[ws.max_row][1].font = bold
+    ws.append(at({"invoice_number": "Closing balance", "tds_pending": tc["closing_pending"],
+                  "balance": report["closing_balance"]}))
     ws[ws.max_row][1].font = bold
     for i, (k, _, money) in enumerate(cols, start=1):
         ws.column_dimensions[get_column_letter(i)].width = 16 if money else 18
