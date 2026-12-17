@@ -160,6 +160,15 @@ def clean_proof_url(raw: str | None) -> str | None:
     return url
 
 
+class NewTdsReceiptIn(BaseModel):
+    """16 Dec 2026 — the Form 16A is already in: record it in Received TDS with
+    this receipt (amount = the TDS on the invoice)."""
+    received_date: date
+    certificate_number: str | None = Field(default=None, max_length=64)
+    quarter: str | None = Field(default=None, max_length=16)
+    reference_number: str | None = Field(default=None, max_length=128)
+
+
 class ReceiptTdsIn(BaseModel):
     invoice_id: int
     #: Percent the customer deducted; wins over tds_amount.
@@ -171,6 +180,11 @@ class ReceiptTdsIn(BaseModel):
     #: TDS is the rest of its open balance and this is the cash mapped to it.
     received_amount: Decimal | None = Field(default=None, gt=0)
     section: str | None = Field(default=None, max_length=16)
+    #: 16 Dec 2026 — the TDS is already received: mark it received from this
+    #: Received TDS entry (Form 16A recorded before) …
+    tds_receipt_id: int | None = None
+    #: … or record a new Received TDS entry for it now.
+    new_tds_receipt: NewTdsReceiptIn | None = None
 
 
 
@@ -353,6 +367,71 @@ def _serialize(db: Session, r: CustomerReceipt, customer_name: str | None = None
             "tds_booked_here": iid in tds_here,
         } for iid in inv_ids],
     }
+
+
+def _tds_received_now(db: Session, t: "ReceiptTdsIn", inv, receipt, user) -> Decimal:
+    """16 Dec 2026: when the TDS on `inv` is already received (Form 16A in hand),
+    mark it received from an existing Received TDS entry or a new one recorded
+    now (it then shows in Received TDS). Returns the TDS marked received. The
+    bank receipt's money is never used for it. No commit."""
+    if not t.tds_receipt_id and t.new_tds_receipt is None:
+        return Decimal("0")
+    from models.finance import TdsReceipt
+    from routers.crm.tds_receipts import TdsMapItem, _apply as apply_tds_receipt
+    rec = inv.tds_record
+    num = inv.invoice_number or f"#{inv.id}"
+    if rec is None:
+        raise HTTPException(status_code=400, detail=f"No TDS is recorded on {num} to mark received")
+    db.flush()
+    pending = max(_d(rec.tds_balance), Decimal("0"))
+    if pending <= 0:
+        raise HTTPException(status_code=400, detail=f"The TDS on {num} is already received")
+    if t.tds_receipt_id:
+        tr = db.get(TdsReceipt, t.tds_receipt_id)
+        if tr is None or tr.customer_id != receipt.customer_id:
+            raise HTTPException(status_code=400, detail="That Received TDS entry is not this customer's")
+        if _d(tr.unallocated_amount) < pending:
+            raise HTTPException(status_code=400, detail=(
+                f"Received TDS #{tr.id} has only {float(tr.unallocated_amount or 0):,.2f} left to map; "
+                f"the TDS on {num} is {float(pending):,.2f}"))
+    else:
+        n = t.new_tds_receipt
+        tr = TdsReceipt(
+            customer_id=receipt.customer_id, branch_id=receipt.branch_id, received_date=n.received_date,
+            amount=pending, unallocated_amount=pending,
+            certificate_number=(n.certificate_number or "").strip() or None,
+            quarter=(n.quarter or "").strip() or None,
+            section=(t.section or "").strip().upper() or None,
+            reference_number=(n.reference_number or "").strip() or None,
+            notes=f"Recorded with received amount #{receipt.id}", receipt_id=receipt.id,
+            created_by=user.id,
+        )
+        db.add(tr)
+        db.flush()
+    apply_tds_receipt(db, tr, [inv], [TdsMapItem(invoice_id=inv.id, amount=pending)], user)
+    return pending
+
+
+def _book_tds_lines(db: Session, lines, by_id, receipt, user) -> tuple[Decimal, Decimal, dict]:
+    """Book the TDS of each line (pending from client), then mark it received
+    when the line names a Received TDS entry / a new Form 16A. A line for an
+    invoice that already carries a TDS record and names one only marks it
+    received. Returns (TDS booked, TDS received, received cash per invoice)."""
+    booked = Decimal("0")
+    marked = Decimal("0")
+    received_cash: dict[int, Decimal] = {}
+    for t in lines:
+        inv = by_id[t.invoice_id]
+        received_now = bool(t.tds_receipt_id or t.new_tds_receipt is not None)
+        if not (received_now and inv.tds_record is not None):
+            figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount,
+                                       received=t.received_amount)
+            tds_svc.book(db, inv, figures, section=t.section, receipt_id=receipt.id, user_id=user.id)
+            booked += _d(figures["amount"])
+            if figures.get("received") is not None:
+                received_cash[inv.id] = figures["received"]
+        marked += _tds_received_now(db, t, inv, receipt, user)
+    return booked, marked, received_cash
 
 
 @router.get("/invoice-options")
@@ -821,16 +900,7 @@ def create_receipt(body: ReceiptIn, db: Session = Depends(get_crm_db),
     db.flush()
     # TDS first: it settles part of each invoice, so the cash is spread over
     # what the customer actually owes in money (balance − TDS).
-    tds_total = Decimal("0")
-    received_cash: dict[int, Decimal] = {}
-    for t in tds_items:
-        inv = by_id[t.invoice_id]
-        figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount,
-                                   received=t.received_amount)
-        tds_svc.book(db, inv, figures, section=t.section, receipt_id=receipt.id, user_id=user.id)
-        tds_total += _d(figures["amount"])
-        if figures.get("received") is not None:
-            received_cash[inv.id] = figures["received"]
+    tds_total, tds_marked, received_cash = _book_tds_lines(db, tds_items, by_id, receipt, user)
     receipt.tds_total = tds_total
     if body.items or received_cash:
         # "Amount received" typed in the TDS step is the cash this invoice takes.
@@ -859,8 +929,10 @@ def create_receipt(body: ReceiptIn, db: Session = Depends(get_crm_db),
     msg = f"Received {float(receipt.amount):,.2f} recorded — {len(plan)} invoice(s) settled"
     if prior > 0:
         msg += f", {float(prior):,.2f} set aside for an earlier financial year"
-    if tds_total > 0:
-        msg += f", TDS {float(tds_total):,.2f} pending from client"
+    if tds_total - tds_marked > 0:
+        msg += f", TDS {float(tds_total - tds_marked):,.2f} pending from client"
+    if tds_marked > 0:
+        msg += f", TDS {float(tds_marked):,.2f} received (in Received TDS)"
     if left > 0:
         msg += f", {float(left):,.2f} left unallocated"
     return envelope(data=_serialize(db, receipt, customer.name, getattr(branch, "branch_name", None)),
@@ -1108,16 +1180,7 @@ def allocate_receipt(receipt_id: int, body: AllocateIn, db: Session = Depends(ge
         if t.invoice_id in seen:
             raise HTTPException(status_code=400, detail="TDS is listed twice for one invoice")
         seen.add(t.invoice_id)
-    tds_added = Decimal("0")
-    received_cash: dict[int, Decimal] = {}
-    for t in body.tds or []:
-        inv = by_id[t.invoice_id]
-        figures = tds_svc.work_out(inv, rate=t.tds_rate, base=t.tds_base, amount=t.tds_amount,
-                                   received=t.received_amount)
-        tds_svc.book(db, inv, figures, section=t.section, receipt_id=receipt.id, user_id=user.id)
-        tds_added += _d(figures["amount"])
-        if figures.get("received") is not None:
-            received_cash[inv.id] = figures["received"]
+    tds_added, tds_marked, received_cash = _book_tds_lines(db, list(body.tds or []), by_id, receipt, user)
     try:
         # "Amount received" typed in the TDS step is the cash this invoice takes.
         plan, left = plan_mapping(_d(receipt.unallocated_amount),
@@ -1126,7 +1189,7 @@ def allocate_receipt(receipt_id: int, body: AllocateIn, db: Session = Depends(ge
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not plan and tds_added <= 0:
+    if not plan and tds_added <= 0 and tds_marked <= 0:
         db.rollback()
         raise HTTPException(status_code=400,
                             detail="Nothing to map — the receipt has no unallocated amount, or the ticked invoices are already paid")
@@ -1145,8 +1208,10 @@ def allocate_receipt(receipt_id: int, body: AllocateIn, db: Session = Depends(ge
     db.refresh(receipt)
     applied = sum((a for _, a in plan), Decimal("0"))
     msg = f"Mapped {float(applied):,.2f} to {len(plan)} invoice(s)"
-    if tds_added > 0:
-        msg += f", TDS {float(tds_added):,.2f} pending from client"
+    if tds_added - tds_marked > 0:
+        msg += f", TDS {float(tds_added - tds_marked):,.2f} pending from client"
+    if tds_marked > 0:
+        msg += f", TDS {float(tds_marked):,.2f} received (in Received TDS)"
     msg += f" — {float(left):,.2f} still on account" if left > 0 else " — nothing left on account"
     if moved_note:
         msg = f"{moved_note} {msg}"

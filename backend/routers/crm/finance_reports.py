@@ -35,7 +35,10 @@ from __future__ import annotations
 from datetime import date, timedelta
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+import rate_limit as _rl
+from rate_limit import REPORT_RATE
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -147,7 +150,9 @@ def ledger_branch_summary(entries: list[dict], names: dict[int, str]) -> list[di
 
 
 @router.get("/customer-ledger")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def customer_ledger(
+    request: Request,  # required by slowapi when the limiter is active
     customer_id: int,
     date_from: date | None = None,
     date_to: date | None = None,
@@ -323,7 +328,9 @@ def customer_ledger(
 
 
 @router.get("/invoice-ledger")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page flooded this heavy report and took the app down
 def invoice_ledger(
+    request: Request,  # required by slowapi when the limiter is active
     customer_id: int | None = None,
     branch_id: int | None = None,
     project_id: int | None = None,
@@ -409,7 +416,9 @@ def invoice_ledger(
 
 
 @router.get("/receivables")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def receivables(
+    request: Request,  # required by slowapi when the limiter is active
     as_of: date | None = None,
     customer_id: int | None = None,
     branch_id: int | None = None,

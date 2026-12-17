@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+import rate_limit as _rl
+from rate_limit import REPORT_RATE
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -176,7 +179,9 @@ def invoice_approvals(
 
 
 @router.get("/billing")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def billing_tracker(
+    request: Request,  # required by slowapi when the limiter is active
     customer_id: int | None = None,
     month: str | None = Query(None, description="YYYY-MM — the month the work was done"),
     stage: str | None = Query(None, description="a stage key, 'open', or blank for all"),
@@ -310,8 +315,20 @@ def team_overview(
 # --------------------------------------------- CEO dashboard tabs (28 Sep 2026)
 
 
+@router.get("/data-version")
+def dashboard_data_version(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(any_crm_role)):
+    """17 Dec 2026 — a fingerprint of the money data (services/data_version.py).
+    Open dashboards poll it every 10 s and rebuild only when it changed. Declared
+    before every parametric /dashboard route."""
+    from services.data_version import money_version
+
+    return envelope({"version": money_version(db)})
+
+
 @router.get("/ceo")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def ceo_dashboard(
+    request: Request,  # required by slowapi when the limiter is active
     tab: str = Query("finance", description="finance | customer | sales | people"),
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
     period: str | None = Query(None, description="month | quarter | fy (default fy)"),
@@ -341,7 +358,9 @@ def ceo_dashboard(
 
 
 @router.get("/ceo/drill/{metric}")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def ceo_drilldown(
+    request: Request,  # required by slowapi when the limiter is active
     metric: str,
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
     period: str | None = Query(None, description="month | quarter | fy (default fy)"),

@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+import rate_limit as _rl
+from rate_limit import REPORT_RATE
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -129,7 +132,9 @@ def recruiter_productivity_report(
 
 
 @router.get("/invoice-summary")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def invoice_summary_report(
+    request: Request,  # required by slowapi when the limiter is active
     month: str | None = Query(None, description="YYYY-MM; blank = current month"),
     basis: str = Query("invoice", description="invoice = dated in the month · work = for the month's work"),
     customer_id: int | None = Query(None),
@@ -156,7 +161,9 @@ def invoice_summary_report(
 
 
 @router.get("/candidate-billing")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def candidate_billing_report(
+    request: Request,  # required by slowapi when the limiter is active
     period: str = Query("month", description="month | quarter | fy | custom | all"),
     month: str | None = Query(None, description="YYYY-MM anchor for month / quarter / fy"),
     date_from: str | None = Query(None, description="YYYY-MM (custom)"),
@@ -205,7 +212,9 @@ def candidate_billing_report(
 
 
 @router.get("/revenue")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def revenue(
+    request: Request,  # required by slowapi when the limiter is active
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
     period: str | None = Query(None, description="month | quarter | fy (default month)"),
     customer_id: int | None = Query(None, ge=1, description="Narrow the whole report to one customer"),
@@ -227,7 +236,9 @@ def revenue(
 
 
 @router.get("/revenue/invoice-tracker")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def revenue_invoice_tracker(
+    request: Request,  # required by slowapi when the limiter is active
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
     period: str | None = Query(None, description="month | quarter | fy (default month)"),
     customer_id: int | None = Query(None, ge=1),
@@ -256,7 +267,9 @@ def revenue_invoice_tracker(
 
 
 @router.get("/revenue/placements")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def revenue_placements(
+    request: Request,  # required by slowapi when the limiter is active
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
     period: str | None = Query(None, description="month | quarter | fy (default month)"),
     date_from: str | None = Query(None, description="Custom range start YYYY-MM-DD (overrides the zoom)"),
@@ -352,7 +365,9 @@ def revenue_targets(
 
 
 @router.get("/revenue/export.xlsx")
+@_rl.limit(REPORT_RATE)   # 16 Dec 2026: a looping page must not take the server down
 def revenue_export(
+    request: Request,  # required by slowapi when the limiter is active
     month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
     period: str | None = Query(None, description="month | quarter | fy (default month)"),
     customer_id: int | None = Query(None, ge=1),

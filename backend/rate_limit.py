@@ -86,3 +86,10 @@ def limit(spec: str, key_func: Callable | None = None) -> Callable:
             return fn
         return _noop
     return _limiter.limit(spec, key_func=key_func) if key_func else _limiter.limit(spec)
+
+
+#: 16 Dec 2026 — the heavy finance reports and dashboards (Customer Ledger,
+#: receivables, Revenue, Candidate Billing, Invoice Summary, CEO dashboard + drill
+#: pages, Billing Tracker): per IP, enough for a team clicking around, too little
+#: for a looping browser tab to fill the worker threads and the DB pool.
+REPORT_RATE = "90/minute"
