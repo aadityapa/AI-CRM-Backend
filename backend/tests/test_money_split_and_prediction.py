@@ -221,3 +221,20 @@ def test_due_balance_is_the_ledger_balance_18_dec():
     waiting = invoice_money({**inv, "balance": 118000, "status": "Unpaid", "customer_approved": False}, 0.0, None, 0.10)
     assert waiting["due_balance"] == 0 and waiting["awaiting_approval"] == 118000
 
+
+def test_approved_revenue_minus_received_is_due_18_dec():
+    """18 Dec 2026 (evening): the Dashboard's three cards follow the Customer Ledger —
+    Customer approved revenue (Grand Total) − Received Amount = Due."""
+    from services.money_split import invoice_money
+    base = {"sub_total": 100000, "grand_total": 118000, "customer_approved": True}
+    rows = [
+        invoice_money({**base, "balance": 0, "status": "Paid"}, 108000, {"amount": 10000, "received": 0}, 0.10),
+        invoice_money({**base, "balance": 68000, "status": "Partially_Paid"}, 50000, None, 0.10),
+        invoice_money({**base, "balance": 118000, "status": "Unpaid"}, 0.0, None, 0.10),
+        invoice_money({**base, "balance": 118000, "status": "Unpaid", "customer_approved": False}, 0.0, None, 0.10),
+    ]
+    t = {k: sum(r[k] for r in rows) for k in ("approved_inc", "approved_received", "approved_due", "approved_cash", "approved_tds", "due_balance")}
+    assert t["approved_inc"] == 354000 and t["approved_received"] == 168000 and t["approved_due"] == 186000
+    assert t["approved_inc"] - t["approved_received"] == t["approved_due"] == t["due_balance"]
+    assert t["approved_cash"] == 158000 and t["approved_tds"] == 10000
+

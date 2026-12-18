@@ -404,7 +404,8 @@ def _finance(db: Session, period: Period, today: date,
     explicit_project = bool(project_id)
     cash = _safe(lambda: cash_month.cash_by_month(
         months,
-        cash_month.cash_payments(db, period.start, period.end, _invoice_filters(customer_id, scoped)),
+        cash_month.cash_payments(db, period.start, period.end, _invoice_filters(customer_id, scoped),
+                                 basis=period.basis),
         cash_month.cash_on_account(db, period.start, period.end, customer_id, branch_id,
                                    explicit_project),
         period.start), {}, "cash month")

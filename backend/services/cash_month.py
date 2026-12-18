@@ -107,7 +107,8 @@ def on_account_summary(db: Session, today: date, customer_id=None, branch_id=Non
     }
 
 
-def cash_payments(db: Session, start: date, end: date, invoice_filters: list) -> list[dict]:
+def cash_payments(db: Session, start: date, end: date, invoice_filters: list,
+                  basis: str = "work") -> list[dict]:
     """Mapped payments by the day the money arrived (`payment_date`).
 
     Each row also carries `work` — the invoice's WORK month (1st of the month;
@@ -126,7 +127,12 @@ def cash_payments(db: Session, start: date, end: date, invoice_filters: list) ->
         .where(InvoicePayment.payment_date >= start, InvoicePayment.payment_date <= end,
                *invoice_filters)
     ).all()
-    return [{"date": r[0], "amount": _num(r[1]), "work": work_date(r[2], r[3], r[4])} for r in rows]
+    # 18 Dec 2026: a Date wise period counts invoices by their INVOICE date, so
+    # "this period's / earlier invoices" must be split by that date too — otherwise
+    # cash for March work invoiced in April read as "earlier" while its invoice was
+    # inside the period's revenue.
+    return [{"date": r[0], "amount": _num(r[1]),
+             "work": r[4] if basis == "invoice" else work_date(r[2], r[3], r[4])} for r in rows]
 
 
 def cash_on_account(db: Session, start: date, end: date, customer_id=None, branch_id=None,
