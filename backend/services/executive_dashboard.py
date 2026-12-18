@@ -427,6 +427,10 @@ def _finance(db: Session, period: Period, today: date,
     money_total = money_split.totals(monthly)
     money_total["predicted"] = round(sum(r["predicted"] for r in monthly), 2)
     money_total["tds_rate_pct"] = round(tds_rate * 100, 2)
+    # 18 Dec 2026 — how many invoices the Revenue card counts, and how many of
+    # them the customer has approved.
+    money_total["invoices"] = sum(int(r.get("invoices") or 0) for r in monthly)
+    money_total["approved_invoices"] = sum(int(r.get("approved_invoices") or 0) for r in monthly)
     # 20 Nov 2026 — what Total Due is made of, and the cash that arrived this
     # period for invoices of EARLIER periods (the gap between the two views).
     money_total.update(cash_month.due_breakdown(money_total, on_account))

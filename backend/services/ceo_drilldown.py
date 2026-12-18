@@ -390,6 +390,7 @@ def with_money_split(db: Session, rows: list[dict]) -> dict:
     total = money_split.totals(rows)
     total["tds_rate_pct"] = round(rate * 100, 2)
     total["invoices"] = len(rows)
+    total["approved_invoices"] = sum(1 for r in rows if r.get("customer_approved") is not False)
     return total
 
 
@@ -540,6 +541,8 @@ def m_billed(db, period: Period, today: date, customer_id=None, project_id=None,
         return _received_page(db, period, rows, money, customer_id, project_id)
     if scope == "due":
         return _due_page(db, period, rows, money, customer_id, project_id)
+    if scope == "approved":
+        return _approved_page(db, period, rows, customer_id, project_id, basis)
     pct_of = lambda part, whole: f"{_pct(part, whole) or 0:.0f}%"  # noqa: E731
     word = "year" if period.kind == "fy" else "period"
     return {
@@ -634,6 +637,48 @@ DUE_COLUMNS = [
 
 def _sum(rows: list[dict], key: str) -> float:
     return round(sum(float(r.get(key) or 0) for r in rows), 2)
+
+
+def _approved_page(db, period: Period, all_rows: list[dict], customer_id, project_id, basis: str) -> dict:
+    """18 Dec 2026 (CEO ask) — the invoices the customer has approved: the Customer
+    Ledger's "Customer approved" view for the same dates."""
+    rows = [r for r in all_rows if r.get("customer_approved") is not False]
+    waiting = [r for r in all_rows if r.get("customer_approved") is False]
+    rows.sort(key=lambda r: (r.get("_date") or date.min, r["id"]), reverse=True)
+    ex_, inc_ = _sum(rows, "revenue_ex"), _sum(rows, "revenue_inc")
+    stage_defs = [(k, billing_rules.STAGE_LABELS[k], STAGE_TONE[k]) for k in _LIVE_STAGES]
+    for r in rows:
+        r["segment"] = r["stage"]
+    by = "invoice date" if basis == "invoice" else "WORK month — the timesheet's month; a manual invoice uses its invoice date"
+    return {
+        "title": "Customer approved revenue",
+        "question": f"Every invoice of {period.label} the customer has approved",
+        "kpis": [
+            kpi("approved_ex", "Customer approved revenue (Ex. Tax)", ex_, tone="success",
+                sub=f"{len(rows)} invoices · before GST", go={"segments": [], "sort": "revenue_ex"}),
+            kpi("approved_inc", "With GST", inc_, tone="success",
+                sub=f"GST {_compact(_sum(rows, 'tax'))}", go={"segments": [], "sort": "revenue_inc"}),
+            kpi("received_bank", "Received in bank", _sum(rows, "received_bank"), tone="success",
+                go={"segments": [], "where": "received_bank", "sort": "received_bank"}),
+            kpi("total_due", "Due", _sum(rows, "total_due"), tone="warning" if _sum(rows, "total_due") else "success",
+                sub=f"Bank {_compact(_sum(rows, 'due_bank'))} · TDS {_compact(_sum(rows, 'due_tds'))}",
+                go={"segments": [], "where": "total_due", "sort": "total_due"}),
+            kpi("waiting", "Not approved yet", _sum(waiting, "revenue_ex"), tone="warning" if waiting else "success",
+                sub=f"{len(waiting)} invoices · not in this list"),
+        ],
+        "charts": [],
+        "segments": segments(rows, stage_defs, "revenue_ex"),
+        "default_segment": None,
+        "tables": [table("invoices", "Customer approved invoices", BILLED_COLUMNS, _strip(rows),
+                         subtitle="The Revenue (Ex. Tax) column adds up to the Customer approved revenue card on the Dashboard.")],
+        "related": [{"metric": "billed", "label": "Revenue — every invoice"},
+                    {"metric": "billed", "scope": "due", "label": "Due"},
+                    {"metric": "billed", "scope": "received", "label": "Received"}],
+        "notes": [f"Invoices of the period (by {by}). Tax invoices only.",
+                  "Customer approved = Sales confirmed the customer's approval on the invoice "
+                  "(My Tasks ▸ Confirm with customer). The same invoices as Reports ▸ Customer Ledger ▸ Customer approved."]
+                 + _scope_note(customer_id, project_id),
+    }
 
 
 def _received_page(db, period: Period, all_rows: list[dict], money: dict, customer_id, project_id) -> dict:

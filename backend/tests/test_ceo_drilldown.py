@@ -231,3 +231,17 @@ def test_every_metric_answers_for_a_date_range_18_dec(book):
         json.dumps(r, default=str)
     billed = cd.drilldown(book, "billed", "2026-04-01:2026-09-30", "custom", today=TODAY)
     assert billed["filters"]["basis"] == "invoice", "a date range counts by the invoice date"
+
+
+def test_customer_approved_revenue_card_and_its_page_18_dec(book):
+    """18 Dec 2026 (CEO ask): the Dashboard carries the revenue of customer-approved
+    invoices with the invoice counts, and the card opens exactly those invoices."""
+    money = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]["money"]
+    assert money["invoices"] >= money["approved_invoices"] >= 0
+    assert money["approved_ex"] <= money["revenue_ex"] + 0.01
+    page = _page(book, "billed", scope="approved")
+    assert page["charts"] == [] and page["title"] == "Customer approved revenue"
+    rows = page["tables"][0]["rows"]
+    assert len(rows) == money["approved_invoices"]
+    assert round(sum(r["revenue_ex"] for r in rows), 2) == pytest.approx(money["approved_ex"], abs=0.05)
+    assert all(r.get("customer_approved") is not False for r in rows)

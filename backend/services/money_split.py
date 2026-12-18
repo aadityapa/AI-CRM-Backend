@@ -62,10 +62,19 @@ from sqlalchemy.orm import Session
 
 KEYS = ("revenue_ex", "revenue_inc", "receivable_bank", "receivable_tds", "received_bank",
         "received_tds", "due_bank", "due_tds", "total_due", "expected_tds",
-        "received_ex", "due_ex", "awaiting_approval", "awaiting_approval_ex")
+        "received_ex", "due_ex", "awaiting_approval", "awaiting_approval_ex",
+        # 18 Dec 2026 — revenue of invoices the customer has approved (the Customer
+        # Ledger's "Customer approved" view): value before GST / with GST.
+        "approved_ex", "approved_inc")
 
 #: The keys that move to "awaiting approval" while the customer has not approved.
 DUE_KEYS = ("due_bank", "due_tds", "total_due", "due_ex", "expected_tds")
+
+
+def is_customer_approved(inv: dict) -> bool:
+    """Sales confirmed the customer's approval (`customer_approved_at`). A row that
+    does not carry the flag counts as approved (older callers). PURE."""
+    return inv.get("customer_approved") is not False
 
 
 def counts_as_due(inv: dict, cash: float = 0.0, tds_booked: float = 0.0) -> bool:
@@ -150,6 +159,8 @@ def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float,
         "due_bank": due_bank, "due_tds": due_tds, "total_due": due_bank + due_tds,
         "expected_tds": expected,
         "awaiting_approval": 0.0, "awaiting_approval_ex": 0.0,
+        "approved_ex": ex if is_customer_approved(inv) else 0.0,
+        "approved_inc": inc if is_customer_approved(inv) else 0.0,
     }
     if not counts_as_due(inv, cash, booked):
         out["awaiting_approval"] = out["total_due"]
@@ -177,17 +188,19 @@ def money_by_month(months, invoices: list[dict], payments: list[dict],
     out: dict[str, dict] = {}
     for m in months:
         acc = {k: 0.0 for k in KEYS}
-        n = 0
+        n = ok = 0
         for inv in invoices:
             d = inv.get("invoice_date")
             if not d or not (m.start <= d <= m.end):
                 continue
             n += 1
+            ok += 1 if is_customer_approved(inv) else 0
             row = invoice_money(inv, cash_by.get(inv["id"], 0.0), tds.get(inv["id"]), rate,
                                 gst_by.get(inv["id"]) if inv["id"] in gst_by else None)
             for k in KEYS:
                 acc[k] += row[k]
-        out[m.key] = {**{k: round(v, 2) for k, v in acc.items()}, "invoices": n}
+        out[m.key] = {**{k: round(v, 2) for k, v in acc.items()}, "invoices": n,
+                      "approved_invoices": ok}
     return out
 
 
