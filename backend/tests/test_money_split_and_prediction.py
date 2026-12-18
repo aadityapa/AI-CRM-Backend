@@ -238,3 +238,16 @@ def test_approved_revenue_minus_received_is_due_18_dec():
     assert t["approved_inc"] - t["approved_received"] == t["approved_due"] == t["due_balance"]
     assert t["approved_cash"] == 158000 and t["approved_tds"] == 10000
 
+
+
+def test_approved_tds_received_is_the_ledgers_tds_received_18_dec():
+    """18 Dec 2026 (night): Grand Total = bank + TDS received + TDS pending + balance
+    (+ adjusted) on approved invoices; an unapproved invoice adds nothing."""
+    from services.money_split import invoice_money
+    base = {"sub_total": 100000, "grand_total": 118000, "customer_approved": True}
+    a = invoice_money({**base, "balance": 0, "status": "Paid"}, 108000, {"amount": 10000, "received": 4000}, 0.10)
+    assert a["approved_cash"] == 108000 and a["approved_tds_received"] == 4000 and a["tds_cert_pending"] == 6000
+    assert a["approved_inc"] == a["approved_cash"] + a["approved_tds_received"] + a["tds_cert_pending"] + a["approved_due"]
+    b = invoice_money({**base, "balance": 0, "status": "Paid", "customer_approved": False}, 108000,
+                      {"amount": 10000, "received": 4000}, 0.10)
+    assert b["approved_tds_received"] == 0

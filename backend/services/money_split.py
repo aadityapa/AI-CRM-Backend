@@ -75,7 +75,9 @@ KEYS = ("revenue_ex", "revenue_inc", "receivable_bank", "receivable_tds", "recei
         # invoices: Grand Total − (cash + TDS deducted + adjusted) = Balance.
         # `approved_received` = everything that settled them, `approved_cash` the bank
         # part, `approved_tds` the TDS the customer deducted, `approved_due` the balance.
-        "approved_received", "approved_cash", "approved_tds", "approved_due")
+        "approved_received", "approved_cash", "approved_tds", "approved_due",
+        # 18 Dec 2026 (night): Form 16A received on approved invoices (the ledger's "TDS received").
+        "approved_tds_received")
 
 #: The keys that move to "awaiting approval" while the customer has not approved.
 DUE_KEYS = ("due_bank", "due_tds", "total_due", "due_ex", "expected_tds", "due_balance", "tds_cert_pending")
@@ -180,8 +182,10 @@ def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float,
         out["approved_received"] = max(0.0, inc - open_bal)
         out["approved_cash"] = min(cash, out["approved_received"])
         out["approved_tds"] = min(booked, max(0.0, out["approved_received"] - out["approved_cash"]))
+        out["approved_tds_received"] = max(0.0, float(tds_in or 0.0))
     else:
-        out.update({"approved_due": 0.0, "approved_received": 0.0, "approved_cash": 0.0, "approved_tds": 0.0})
+        out.update({"approved_due": 0.0, "approved_received": 0.0, "approved_cash": 0.0, "approved_tds": 0.0,
+                    "approved_tds_received": 0.0})
     if not counts_as_due(inv, cash, booked):
         out["awaiting_approval"] = out["total_due"]
         out["awaiting_approval_ex"] = out["due_ex"]
