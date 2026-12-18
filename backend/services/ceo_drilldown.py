@@ -1173,7 +1173,7 @@ def m_margin(db, period: Period, today: date, customer_id=None, project_id=None,
 
 
 def m_target(db, period: Period, today: date, customer_id=None, project_id=None, scope=None) -> dict:
-    rep = revenue_report(db, period.anchor.key, today, period_raw=period.kind)
+    rep = revenue_report(db, period.param, today, period_raw=period.kind)
     t = rep["targets"]
     invoices = ex._invoices_in_window(db, period.start, period.end)
     default = _setting_number(db, TARGET_MONTH_KEY)
@@ -1688,7 +1688,7 @@ def m_onboarded(db, period: Period, today: date, customer_id=None, project_id=No
 
 
 def m_stages(db, period: Period, today: date, customer_id=None, project_id=None, scope=None) -> dict:
-    tower = hiring.hiring_dashboard(db, period.anchor.key, period.kind, today)
+    tower = hiring.hiring_dashboard(db, period.param, period.kind, today)
     sd = tower["stage_delays"]
     rows = [{**r, "link": "profiles", "segment": r["state"]} for r in sd["rows"]]
     return {
@@ -2090,6 +2090,9 @@ def drilldown(db: Session, metric: str, month_raw: str | None = None, period_raw
     # 2 Nov 2026 — a branch is the tuple of its projects (`revenue_report.scope_projects`).
     scoped = scope_projects(db, customer_id, project_id, branch_id)
     basis = "invoice" if (basis or "").strip().lower() == "invoice" else None
+    if period.kind == "custom":
+        # 18 Dec 2026 — a date range always counts by the invoice date.
+        basis = "invoice"
     if basis and metric in BASIS_METRICS:
         body = fn(db, period, today, customer_id, scoped, (scope or "").strip().lower() or None, basis=basis)
         body["notes"] = ["Counted by the invoice date — the Customer Ledger's rule (the Customer tab's basis). "

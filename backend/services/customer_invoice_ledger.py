@@ -259,13 +259,25 @@ def _line(inv: Invoice, prj, po, facets: dict, names: dict, last_paid: dict, tds
     state = buyer_state(inv)
     split = gst_split(inv.tax_amount, (state == SELLER_STATE_CODE) if state else None,
                       override if isinstance(override, dict) else None)
+    # 18 Dec 2026 — the ledger is our books, so a dollar invoice is counted in
+    # RUPEES at the rate Finance typed on it (the rupee copy of the invoice).
+    # The dollar figures stay on the row as `foreign` for the screen to name.
+    from services import currency as _cur
+    code = _cur.currency_of(inv)
+    fx = _cur.books_factor(inv)
+    foreign = _cur.is_foreign(code)
+
+    def inr(v) -> Decimal:
+        return (_d(v) * fx).quantize(Decimal("0.01")) if foreign else _d(v)
+
+    split = {**split, "cgst": inr(split["cgst"]), "sgst": inr(split["sgst"]), "igst": inr(split["igst"])}
     t = tds_by.get(inv.id)
-    tds_deducted = _d(inv.tds_deducted) if _d(inv.tds_deducted) > 0 else (_d(t.tds_amount) if t else ZERO)
-    tds_received = _d(t.tds_paid) if t else ZERO
+    tds_deducted = inr(inv.tds_deducted) if _d(inv.tds_deducted) > 0 else (inr(t.tds_amount) if t else ZERO)
+    tds_received = inr(t.tds_paid) if t else ZERO
     tds_pending = max(tds_deducted - tds_received, ZERO)
-    adjusted = _d(getattr(inv, "settled_adjustment", 0))
-    received = _d(inv.paid_amount)
-    balance = _d(inv.balance_amount)
+    adjusted = inr(getattr(inv, "settled_adjustment", 0))
+    received = inr(inv.paid_amount)
+    balance = inr(inv.balance_amount)
     due = billing_rules.effective_due(inv.due_date, inv.invoice_date)
     days_late = billing_rules.days_late(inv.due_date, inv.invoice_date, today) if balance > 0 else 0
     stage = billing_rules.stage_of_invoice(inv)
@@ -285,10 +297,14 @@ def _line(inv: Invoice, prj, po, facets: dict, names: dict, last_paid: dict, tds
         "po_id": inv.po_id, "po_number": getattr(po, "po_number", None),
         "month": fac.get("month"), "month_label": fac.get("month_label"), "period_label": fac.get("period_label"),
         "owner_id": owner_id, "owner": names["owner_names"].get(owner_id) if owner_id else None,
-        "basic": _num(inv.sub_total), "cgst": _num(split["cgst"]), "sgst": _num(split["sgst"]),
-        "igst": _num(split["igst"]), "gst": _num(inv.tax_amount), "gst_type": split["gst_type"],
-        "round_off": _num(inv.round_off) if inv.round_off is not None else 0.0,
-        "grand_total": _num(inv.grand_total),
+        "basic": _num(inr(inv.sub_total)), "cgst": _num(split["cgst"]), "sgst": _num(split["sgst"]),
+        "igst": _num(split["igst"]), "gst": _num(inr(inv.tax_amount)), "gst_type": split["gst_type"],
+        "round_off": _num(inr(inv.round_off)) if inv.round_off is not None else 0.0,
+        "grand_total": _num(inr(inv.grand_total)),
+        "currency": code,
+        "foreign": ({"currency": code, "rate": _num(fx) if getattr(inv, "exchange_rate", None) else None,
+                     "grand_total": _num(inv.grand_total), "balance": _num(inv.balance_amount)}
+                    if foreign else None),
         "received": _num(received), "received_on": _iso(last_paid.get(inv.id)),
         "tds_deducted": _num(tds_deducted), "tds_received": _num(tds_received), "tds_pending": _num(tds_pending),
         "tds_rate": _num(t.tds_rate) if t and t.tds_rate is not None else None,

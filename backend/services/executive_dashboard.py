@@ -117,7 +117,7 @@ def _period_view(period: Period, today: date) -> dict:
     return {
         "kind": period.kind, "key": period.key, "label": period.label,
         "short_label": period.short_label, "fy_label": period.fy_label,
-        "anchor_month": period.anchor.key, "start": period.start.isoformat(),
+        "anchor_month": period.param, "basis": period.basis, "start": period.start.isoformat(),
         "end": period.end.isoformat(), "months": period.months,
         "is_current": period.contains(today), "comparison_label": period.comparison_label,
         "previous_key": period.previous.key,
@@ -300,7 +300,7 @@ def _invoice_stages(db: Session, period: Period, customer_id=None, scoped=None) 
     BEFORE the period (e.g. March 2026 work, which belongs to FY 2025-26)."""
     from models import Customer, Timesheet
     from services.billing_rules import data_start_date, invoice_stage_case
-    from services.revenue_report import INVOICE_CUSTOMER_ID, _invoice_filters, work_window_clause
+    from services.revenue_report import INVOICE_CUSTOMER_ID, _basis_clause, _invoice_filters
 
     stage = invoice_stage_case()
 
@@ -315,7 +315,7 @@ def _invoice_stages(db: Session, period: Period, customer_id=None, scoped=None) 
             .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
             .join(Customer, Customer.id == INVOICE_CUSTOMER_ID)
             .outerjoin(Timesheet, Timesheet.id == Invoice.timesheet_id)
-            .where(work_window_clause(start, end), *_invoice_filters(customer_id, scoped))
+            .where(_basis_clause(start, end, period.basis), *_invoice_filters(customer_id, scoped))
         ).all()
 
     in_period = stage_counts(rows(period.start, period.end))
@@ -342,13 +342,16 @@ def _finance(db: Session, period: Period, today: date,
 
     24 Oct 2026: `customer_id` / `project_id` narrow every figure — the same SQL
     filters the Revenue report uses, so the tab and the report never disagree."""
-    rep = revenue_report(db, period.anchor.key, today, period.kind,
+    rep = revenue_report(db, period.param, today, period.kind,
                          customer_id=customer_id, project_id=project_id, branch_id=branch_id)
     # 2 Nov 2026 — a branch is the tuple of its projects, the report's own rule.
     scoped = scope_projects(db, customer_id, project_id, branch_id)
-    invoices = _invoices_in_window(db, period.start, period.end, customer_id, scoped)
+    # 18 Dec 2026 — a date range ("Date wise") counts by the invoice date.
+    invoices = _invoices_in_window(db, period.start, period.end, customer_id, scoped,
+                                   basis=period.basis)
     payments = _payments_in_window(db, period.start, period.end, customer_id, scoped,
-                                   branch_id=branch_id if not project_id else None)
+                                   branch_id=branch_id if not project_id else None,
+                                   basis=period.basis)
     deployed = _deployed_rows(db, customer_id, scoped)
     # 30 Nov 2026: SOW / PO billing-plan rows join the forecast (no team behind them).
     from services.po_billing_plan import forecast_rows as _sow_rows
@@ -882,7 +885,7 @@ def _sales(db: Session, period: Period, today: date) -> dict:
     """The hiring control tower's numbers (same module, same definitions) plus
     the position-by-position table the CEO asked for: every open or period-
     touched position with how many joined, internal vs external, and who."""
-    tower = hiring.hiring_dashboard(db, period.anchor.key, period.kind, today)
+    tower = hiring.hiring_dashboard(db, period.param, period.kind, today)
     reqs = hiring._requirement_rows(db)
     joins = hiring._joined_rows(db)
     kinds = _joined_kinds(db, joins)
@@ -1246,7 +1249,11 @@ def _people_placements(db: Session, period: Period, today: date) -> dict | None:
     same rule — with the money taken out: HR reads this through
     `/api/dashboard/people`, and billing is Admin / CEO's. Never raises."""
     try:
-        rep = placements_report(db, month_raw=period.anchor.key, period_raw=period.kind, today=today)
+        if period.kind == "custom":
+            rep = placements_report(db, date_from=period.start.isoformat(),
+                                    date_to=period.end.isoformat(), today=today)
+        else:
+            rep = placements_report(db, month_raw=period.anchor.key, period_raw=period.kind, today=today)
     except Exception:  # pragma: no cover — a failing panel must not blank the tab
         logger.warning("people placements failed", exc_info=True)
         return None

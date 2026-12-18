@@ -558,3 +558,49 @@ def test_customer_tab_follows_the_customer_ledger_15_dec(book):
     assert by["APTIV"]["outstanding"] == 118_000 + 47_200, "Outstanding uses the same customer rule"
     assert by["HARMAN"]["outstanding"] == 136_000 + 59_000
     assert harman.id == by["HARMAN"]["customer_id"]
+
+
+# ---------------------------------------------------------------------------
+# 18 Dec 2026 — "Date wise": any From – To range beside Month / Quarter / FY
+# ---------------------------------------------------------------------------
+
+def test_a_date_range_is_a_period_of_its_own():
+    from services.revenue_report import Period, RangePeriod
+    p = Period.parse("custom", "2026-06-10:2026-08-20", TODAY)
+    assert isinstance(p, RangePeriod) and p.kind == "custom"
+    assert (p.start.isoformat(), p.end.isoformat()) == ("2026-06-10", "2026-08-20")
+    assert p.month_keys == ["2026-06", "2026-07", "2026-08"]
+    assert p.param == "2026-06-10:2026-08-20" and p.basis == "invoice"
+    # The same parameter round-trips; "previous" is the same number of days before.
+    assert Period.parse("custom", p.param, TODAY) == p
+    assert (p.previous.end - p.previous.start).days == (p.end - p.start).days
+    assert p.previous.end.isoformat() == "2026-06-09"
+    assert round(p.month_share(p.first_month), 4) == round(21 / 30, 4)
+    # FY / month / quarter keep the work month and the anchor month.
+    fy = Period.parse("fy", "2026-09", TODAY)
+    assert fy.param == "2026-09" and fy.basis == "work" and fy.month_share(fy.first_month) == 1.0
+    for bad in ("2026-06-10", "2026-08-20:2026-06-10", "x:y", "2020-01-01:2026-01-01"):
+        with pytest.raises(ValueError):
+            Period.parse("custom", bad, TODAY)
+
+
+def test_every_tab_answers_for_a_date_range(book):
+    whole = ed.executive_dashboard(book, "finance", "2026-04-01:2027-03-31", "custom", today=TODAY)
+    assert whole["period"]["kind"] == "custom"
+    assert whole["period"]["anchor_month"] == "2026-04-01:2027-03-31"
+    assert whole["period"]["basis"] == "invoice"
+    assert len(whole["data"]["monthly"]) == 12
+    for tab in ed.TABS:
+        r = ed.executive_dashboard(book, tab, "2026-06-10:2026-08-20", "custom", today=TODAY)
+        assert r["period"]["start"] == "2026-06-10" and r["period"]["end"] == "2026-08-20"
+    fin = ed.executive_dashboard(book, "finance", "2026-06-10:2026-08-20", "custom", today=TODAY)["data"]
+    assert [m["key"] for m in fin["monthly"]] == ["2026-06", "2026-07", "2026-08"]
+    # The month rows add up to the range's headline — nothing outside the dates.
+    assert round(sum(m["billed"] for m in fin["monthly"]), 2) == round(fin["headline"]["billed"], 2)
+
+
+def test_a_narrower_date_range_never_bills_more(book):
+    wide = ed.executive_dashboard(book, "finance", "2026-04-01:2026-09-30", "custom", today=TODAY)["data"]
+    narrow = ed.executive_dashboard(book, "finance", "2026-09-01:2026-09-10", "custom", today=TODAY)["data"]
+    assert narrow["headline"]["billed"] <= wide["headline"]["billed"]
+    assert wide["headline"]["billed"] > 0

@@ -94,6 +94,29 @@ def factor(currency: str | None, rate) -> Decimal:
     return Decimal(str(rate))
 
 
+def books_factor(invoice) -> Decimal:
+    """Rupees per 1 unit of the invoice's currency, for OUR BOOKS (18 Dec 2026):
+    the Customer Ledger, Who owes us, the Billing Tracker and the invoice tracker
+    count a dollar invoice in rupees — the rupee copy of the invoice. The rate is
+    the one Finance typed on the tax invoice; a dollar PROFORMA has none yet, so
+    it is read at Settings ▸ `finance.usd_inr_rate` (default 84) until it is
+    converted. 1 for a rupee invoice. Never raises."""
+    try:
+        code = currency_of(invoice)
+        if not is_foreign(code):
+            return Decimal("1")
+        rate = getattr(invoice, "exchange_rate", None)
+        if rate not in (None, ""):
+            return Decimal(str(rate))
+        try:
+            from services.org_settings import setting
+            return Decimal(str(setting("finance.usd_inr_rate") or "84"))
+        except Exception:  # noqa: BLE001
+            return Decimal("84")
+    except Exception:  # noqa: BLE001
+        return Decimal("1")
+
+
 def is_zero_rated_slab(tax_slab) -> bool:
     """GST 0 % on the PO — None means "not set", which is NOT zero rated."""
     if tax_slab is None or tax_slab == "":

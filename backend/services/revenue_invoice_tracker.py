@@ -238,6 +238,7 @@ def invoice_tracker(db: Session, month_raw: str | None = None, period_raw: str |
             Timesheet.id, Timesheet.year, Timesheet.month,
             Timesheet.period_start_date, Timesheet.period_end_date, Timesheet.approved_figures,
             Employee.first_name, Employee.last_name, Employee.employee_code,
+            Invoice.currency, Invoice.exchange_rate,
         )
         .join(Project, Project.id == Invoice.project_id)
         .outerjoin(PurchaseOrder, PurchaseOrder.id == Invoice.po_id)
@@ -269,7 +270,14 @@ def invoice_tracker(db: Session, month_raw: str | None = None, period_raw: str |
     for r in rows:
         (inv_id, number, inv_date, sub, tax, grand, cash, tds, status, pdr, pdd, split_no, split_qty,
          split_start, split_end, cust_id, cust, project, ts_id, ts_year, ts_month, p_start, p_end,
-         figures, first, last, code) = r
+         figures, first, last, code, cur_code, cur_rate) = r
+        # 18 Dec 2026 — the Revenue page is in rupees: a dollar invoice is read at
+        # its own exchange rate (rate / expected revenue / amounts / money in).
+        from services import currency as _cur
+        fx = float(_cur.factor(cur_code, cur_rate))
+        if fx != 1.0:
+            sub, tax, grand, cash, tds = (None if v is None else float(v) * fx for v in (sub, tax, grand, cash, tds))
+            pdr = None if pdr is None else float(pdr) * fx
         line = summary = None
         figures = figures or {}
         items = figures.get("line_items") if isinstance(figures, dict) else None
@@ -281,6 +289,10 @@ def invoice_tracker(db: Session, month_raw: str | None = None, period_raw: str |
             line, summary = _live_figures(db, ts_id)
         inv = {"sub_total": _f(sub), "per_day_rate": pdr, "per_day_days": pdd,
                "split_no": split_no, "split_qty": split_qty}
+        if fx != 1.0 and line:
+            line = {**line, **{k: (float(line[k]) * fx) for k in
+                               ("rate_per_unit", "per_day_charge", "monthly_cost", "billing_rate", "rate", "amount")
+                               if isinstance(line.get(k), (int, float)) or (isinstance(line.get(k), str) and line.get(k).replace(".", "", 1).isdigit())}}
         days = day_columns(inv, line, summary)
         if split_no is not None and split_start and split_end:
             days["no_of_days"] = float((split_end - split_start).days + 1)
@@ -312,6 +324,9 @@ def invoice_tracker(db: Session, month_raw: str | None = None, period_raw: str |
         }
         if ts_id is None:
             row["manual"] = True
+        if fx != 1.0:
+            row["currency"] = cur_code
+            row["exchange_rate"] = fx
         out.append(row)
 
     out.sort(key=lambda x: ((x["customer"] or "").lower(), x["billing_month"] or "",

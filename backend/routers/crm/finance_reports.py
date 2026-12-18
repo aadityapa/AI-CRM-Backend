@@ -195,6 +195,19 @@ def customer_ledger(
         select(CreditNote).where(CreditNote.invoice_id.in_(invoice_ids or [-1]))
     ).scalars().all()
 
+    # 18 Dec 2026 — the statement is our books: a dollar invoice, and every
+    # payment / TDS / credit note / adjustment on it, is counted in RUPEES at the
+    # invoice's own exchange rate (the rupee copy of the invoice).
+    from services.currency import books_factor as _books_factor
+
+    def _fx(inv_) -> Decimal:
+        return _books_factor(inv_) if inv_ is not None else Decimal("1")
+
+    def _inr(amount, inv_) -> Decimal:
+        k = _fx(inv_)
+        v = Decimal(amount or 0)
+        return v if k == 1 else (v * k).quantize(Decimal("0.01"))
+
     # Build raw entries: (date, sort_rank, type, ref, note, debit, credit)
     entries: list[dict] = []
     for inv, prj in inv_rows:
@@ -202,7 +215,7 @@ def customer_ledger(
             "date": inv.invoice_date, "rank": 0, "type": "Invoice",
             "ref": inv.invoice_number,
             "note": prj.name if prj is not None else "",
-            "debit": Decimal(inv.grand_total or 0), "credit": ZERO,
+            "debit": _inr(inv.grand_total, inv), "credit": ZERO,
             "invoice_id": inv.id, "invoice_number": inv.invoice_number,
         })
     for p in payments:
@@ -211,13 +224,13 @@ def customer_ledger(
             "date": p.payment_date, "rank": 1, "type": "Payment",
             "ref": p.reference_number or (inv.invoice_number if inv else ""),
             "note": f"{p.payment_mode or 'Payment'} against {inv.invoice_number if inv else '—'}",
-            "debit": ZERO, "credit": Decimal(p.amount or 0),
+            "debit": ZERO, "credit": _inr(p.amount, inv),
             "invoice_id": p.invoice_id, "invoice_number": inv.invoice_number if inv else None,
             "receipt_id": getattr(p, "receipt_id", None),
         })
     for t in tds_rows:
         inv = inv_by_id.get(t.invoice_id)
-        amt = Decimal(t.tds_amount or 0)
+        amt = _inr(t.tds_amount, inv)
         if amt <= 0:
             continue
         entries.append({
@@ -235,14 +248,14 @@ def customer_ledger(
             "ref": cn.credit_note_number,
             "note": f"{cn.credit_type} against {inv.invoice_number if inv else '—'}"
                     + (f" · {cn.status}" if getattr(cn, "status", None) else ""),
-            "debit": ZERO, "credit": Decimal(cn.total_amount or 0),
+            "debit": ZERO, "credit": _inr(cn.total_amount, inv),
             "invoice_id": cn.invoice_id, "invoice_number": inv.invoice_number if inv else None,
             "credit_note_id": cn.id,
         })
     # Settled in full by Finance / Admin (0154): the balance adjusted — a credit
     # on the statement (not cash), dated the day it was settled.
     for inv, _prj in inv_rows:
-        adj = Decimal(getattr(inv, "settled_adjustment", 0) or 0)
+        adj = _inr(getattr(inv, "settled_adjustment", 0), inv)
         if adj > 0:
             at = getattr(inv, "settled_at", None)
             entries.append({
@@ -442,6 +455,15 @@ def receivables(
         inv_rows = [r for r in inv_rows if branch_matches((br.get(r[0].id) or (None, None))[0], branch_id)]
     invoice_ids = [inv.id for inv, _, _ in inv_rows]
 
+    # 18 Dec 2026 — in rupees: a dollar invoice and its money at its own rate.
+    from services.currency import books_factor as _books_factor
+    fx_by_inv = {inv.id: _books_factor(inv) for inv, _p, _c in inv_rows}
+
+    def _inr(amount, inv_id) -> Decimal:
+        k = fx_by_inv.get(inv_id) or Decimal("1")
+        v = Decimal(amount or 0)
+        return v if k == 1 else (v * k).quantize(Decimal("0.01"))
+
     pay_by_inv: dict[int, Decimal] = {}
     for p in db.execute(
         select(InvoicePayment).where(
@@ -449,13 +471,13 @@ def receivables(
             InvoicePayment.payment_date <= as_of,
         )
     ).scalars().all():
-        pay_by_inv[p.invoice_id] = pay_by_inv.get(p.invoice_id, ZERO) + Decimal(p.amount or 0)
+        pay_by_inv[p.invoice_id] = pay_by_inv.get(p.invoice_id, ZERO) + _inr(p.amount, p.invoice_id)
 
     tds_by_inv: dict[int, Decimal] = {}
     for t in db.execute(
         select(TdsRecord).where(TdsRecord.invoice_id.in_(invoice_ids or [-1]))
     ).scalars().all():
-        tds_by_inv[t.invoice_id] = tds_by_inv.get(t.invoice_id, ZERO) + Decimal(t.tds_amount or 0)
+        tds_by_inv[t.invoice_id] = tds_by_inv.get(t.invoice_id, ZERO) + _inr(t.tds_amount, t.invoice_id)
 
     cn_by_inv: dict[int, Decimal] = {}
     for cn in db.execute(
@@ -464,7 +486,7 @@ def receivables(
             CreditNote.credit_date <= as_of,
         )
     ).scalars().all():
-        cn_by_inv[cn.invoice_id] = cn_by_inv.get(cn.invoice_id, ZERO) + Decimal(cn.total_amount or 0)
+        cn_by_inv[cn.invoice_id] = cn_by_inv.get(cn.invoice_id, ZERO) + _inr(cn.total_amount, cn.invoice_id)
 
     buckets = tuple(b[0] for b in LATE_BUCKETS)
     from services.invoice_facets import invoice_facets
@@ -482,7 +504,7 @@ def receivables(
             "oldest_days_late": 0, "open_invoices": [], "branches": {},
             **{b: ZERO for b in buckets},
         })
-        total = Decimal(inv.grand_total or 0)
+        total = _inr(inv.grand_total, inv.id)
         received = pay_by_inv.get(inv.id, ZERO)
         tds = tds_by_inv.get(inv.id, ZERO)
         cns = cn_by_inv.get(inv.id, ZERO)

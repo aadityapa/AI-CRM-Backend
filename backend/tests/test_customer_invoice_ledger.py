@@ -106,3 +106,25 @@ def test_tds_closing_is_opening_plus_deducted_less_received():
     assert tc == {"opening_pending": 600, "deducted": 2500, "received": 500, "closing_pending": 2600}
     assert tds_closing(op, totals([row(2000, 0)]), with_opening=False)["closing_pending"] == 2000
 
+
+
+def test_a_dollar_invoice_is_counted_in_rupees():
+    """18 Dec 2026 — the ledger is our books: USD 8,640 at 91.9857 = ₹7,94,756.45."""
+    from datetime import date as _date
+    from decimal import Decimal as _D
+    from types import SimpleNamespace as NS
+    from services import customer_invoice_ledger as L
+
+    inv = NS(id=1, invoice_number="KRSW26-27-02-VF", proforma_number=None, invoice_date=_date(2026, 12, 16),
+             due_date=None, project_id=1, po_id=1, sub_total=_D("8640"), tax_amount=_D("0"), grand_total=_D("8640"),
+             round_off=None, paid_amount=_D("0"), balance_amount=_D("8640"), tds_deducted=_D("0"),
+             settled_adjustment=_D("0"), amount_override=None, buyer_state_code=None, party_snapshot=None,
+             returned_at=None, irn_number=None, customer_approved_at=None, kind="Tax", payment_status="Unpaid",
+             currency="USD", exchange_rate=_D("91.9857"))
+    names = {"customers": {}, "owners": {}, "owner_names": {}}
+    row = L._line(inv, None, None, {}, names, {}, {}, _date(2026, 12, 18))
+    assert row["grand_total"] == 794756.45 and row["basic"] == 794756.45 and row["balance"] == 794756.45
+    assert row["foreign"] == {"currency": "USD", "rate": 91.9857, "grand_total": 8640.0, "balance": 8640.0}
+    inv.currency, inv.exchange_rate = "INR", None
+    row = L._line(inv, None, None, {}, names, {}, {}, _date(2026, 12, 18))
+    assert row["grand_total"] == 8640.0 and row["foreign"] is None

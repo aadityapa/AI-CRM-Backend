@@ -56,7 +56,9 @@ def test_billed_adds_up_to_the_tile_and_says_where_each_invoice_stands(book):
     assert page["charts"] == []
     # 20 Nov 2026 — Received + Due (Ex. Tax) add up to Revenue (Ex. Tax), invoice by invoice.
     for r in rows:
-        assert r["received_ex"] + r["due_ex"] == pytest.approx(r["revenue_ex"], abs=0.05)
+        # 15 Dec 2026: an invoice the customer has not approved yet is "awaiting", not due.
+            assert (r["received_ex"] + r["due_ex"] + (r.get("awaiting_approval_ex") or 0)
+                    == pytest.approx(r["revenue_ex"], abs=0.05))
     assert round(sum(r["revenue_ex"] for r in rows), 2) == tile
     # The page matches the dashboard's own split (services/money_split) to the rupee.
     dash = ed.executive_dashboard(book, "finance", "2026-09", "fy", today=TODAY)["data"]["money"]
@@ -218,3 +220,14 @@ def test_predicted_lists_the_people_and_projects_behind_the_card(book):
     assert {k["key"]: k for k in page["kpis"]}["predicted"]["value"] == pytest.approx(want, abs=0.5)
     for r in people:
         assert r["predicted"] == pytest.approx(r["predicted_done"] + r["predicted_ahead"], abs=0.02)
+
+
+def test_every_metric_answers_for_a_date_range_18_dec(book):
+    """18 Dec 2026 — "Date wise": the drill pages take the same From – To range."""
+    import json
+    for metric in cd.METRICS:
+        r = cd.drilldown(book, metric, "2026-04-01:2026-09-30", "custom", today=TODAY)
+        assert r["period"]["kind"] == "custom" and r["period"]["anchor_month"] == "2026-04-01:2026-09-30"
+        json.dumps(r, default=str)
+    billed = cd.drilldown(book, "billed", "2026-04-01:2026-09-30", "custom", today=TODAY)
+    assert billed["filters"]["basis"] == "invoice", "a date range counts by the invoice date"

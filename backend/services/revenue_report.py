@@ -189,8 +189,10 @@ class Month:
 
 
 #: How far back each zoom level looks in the trend series.
-SERIES_BY_PERIOD = {"month": 12, "quarter": 8, "fy": 5}
-PERIOD_TYPES = ("month", "quarter", "fy")
+SERIES_BY_PERIOD = {"month": 12, "quarter": 8, "fy": 5, "custom": 6}
+PERIOD_TYPES = ("month", "quarter", "fy", "custom")
+#: A date range ("Date wise", 18 Dec 2026) may span at most this many days.
+CUSTOM_MAX_DAYS = 1100
 
 
 @dataclass(frozen=True)
@@ -219,7 +221,31 @@ class Period:
         kind = (kind_raw or "month").strip().lower()
         if kind not in PERIOD_TYPES:
             raise ValueError(f"period must be one of {', '.join(PERIOD_TYPES)}")
+        if kind == "custom":
+            return RangePeriod.from_param(month_raw, today)
         return cls(kind, Month.parse(month_raw, today))
+
+    # 18 Dec 2026 ("Date wise") — what round-trips through `?month=`: the anchor
+    # month, or "YYYY-MM-DD:YYYY-MM-DD" for a date range. Callers that re-parse a
+    # period pass `period.param`, never `period.anchor.key`.
+    @property
+    def param(self) -> str:
+        return self.anchor.key
+
+    #: How invoices are placed in the period: the WORK month (5 Nov 2026 rule) —
+    #: a date range counts by the invoice date instead (see RangePeriod).
+    @property
+    def basis(self) -> str:
+        return "work"
+
+    #: Months of people cost the period carries (CTC / 12 × this × overlap).
+    @property
+    def cost_months(self) -> float:
+        return float(self.months)
+
+    def month_share(self, m: "Month") -> float:
+        """Share (0..1) of calendar month `m` that lies inside the period."""
+        return 1.0
 
     # ------------------------------------------------------------- boundaries
 
@@ -319,6 +345,124 @@ class Period:
     @property
     def comparison_label(self) -> str:
         return {"month": "vs last month", "quarter": "vs last quarter", "fy": "vs last FY"}[self.kind]
+
+
+@dataclass(frozen=True)
+class RangePeriod(Period):
+    """"Date wise" (18 Dec 2026, CEO ask): any From – To range on the dashboards.
+
+    It behaves like a Period everywhere — `start` / `end` are the two dates, the
+    months it touches drive the month rows — with three differences:
+    * invoices are placed by their INVOICE DATE (`basis`), because a work month
+      has no day: 10–20 June could never hold a timesheet invoice otherwise;
+    * "previous" is the same number of days just before, "a year ago" the same
+      dates one year earlier;
+    * targets are prorated by the days of each month inside the range.
+    """
+
+    date_from: date = date(2000, 1, 1)
+    date_to: date = date(2000, 1, 1)
+
+    @classmethod
+    def from_param(cls, raw: str | None, today: date) -> "RangePeriod":
+        text = (raw or "").strip()
+        if not text:
+            # No dates yet: this financial year to date.
+            start = date(today.year if today.month >= FY_START_MONTH else today.year - 1, FY_START_MONTH, 1)
+            return cls.of(start, today)
+        parts = text.replace("_", ":").split(":")
+        if len(parts) != 2:
+            raise ValueError("A date range is written YYYY-MM-DD:YYYY-MM-DD")
+        try:
+            start, end = date.fromisoformat(parts[0].strip()), date.fromisoformat(parts[1].strip())
+        except ValueError as exc:
+            raise ValueError("A date range is written YYYY-MM-DD:YYYY-MM-DD") from exc
+        return cls.of(start, end)
+
+    @classmethod
+    def of(cls, start: date, end: date) -> "RangePeriod":
+        if end < start:
+            raise ValueError("The To date cannot be before the From date")
+        if not 2000 <= start.year <= 2100 or not 2000 <= end.year <= 2100:
+            raise ValueError("The dates are out of range")
+        if (end - start).days + 1 > CUSTOM_MAX_DAYS:
+            raise ValueError("A date range can span at most three years")
+        return cls("custom", Month(end.year, end.month), start, end)
+
+    @property
+    def param(self) -> str:
+        return f"{self.date_from.isoformat()}:{self.date_to.isoformat()}"
+
+    @property
+    def basis(self) -> str:
+        return "invoice"
+
+    @property
+    def first_month(self) -> Month:
+        return Month(self.date_from.year, self.date_from.month)
+
+    @property
+    def months(self) -> int:
+        return ((self.date_to.year - self.date_from.year) * 12
+                + self.date_to.month - self.date_from.month + 1)
+
+    @property
+    def days(self) -> int:
+        return (self.date_to - self.date_from).days + 1
+
+    @property
+    def cost_months(self) -> float:
+        return self.days / 30.4375
+
+    def month_share(self, m: Month) -> float:
+        lo, hi = max(m.start, self.date_from), min(m.end, self.date_to)
+        if hi < lo:
+            return 0.0
+        return ((hi - lo).days + 1) / ((m.end - m.start).days + 1)
+
+    @property
+    def start(self) -> date:
+        return self.date_from
+
+    @property
+    def end(self) -> date:
+        return self.date_to
+
+    @property
+    def key(self) -> str:
+        return f"{self.date_from.isoformat()}_{self.date_to.isoformat()}"
+
+    @property
+    def label(self) -> str:
+        if self.date_from == self.date_to:
+            return f"{self.date_from:%d %b %Y}"
+        return f"{self.date_from:%d %b %Y} – {self.date_to:%d %b %Y}"
+
+    @property
+    def short_label(self) -> str:
+        if self.date_from == self.date_to:
+            return f"{self.date_from:%d %b %y}"
+        return f"{self.date_from:%d %b} – {self.date_to:%d %b %y}"
+
+    def shift(self, n: int) -> "Period":
+        step = timedelta(days=self.days * n)
+        return RangePeriod.of(self.date_from + step, self.date_to + step)
+
+    @staticmethod
+    def _year_back(d: date) -> date:
+        try:
+            return d.replace(year=d.year - 1)
+        except ValueError:      # 29 Feb
+            return d.replace(year=d.year - 1, day=28)
+
+    @property
+    def year_ago(self) -> "Period":
+        return RangePeriod.of(self._year_back(self.date_from), self._year_back(self.date_to))
+
+    @property
+    def comparison_label(self) -> str:
+        return "vs the day before" if self.days == 1 else f"vs the {self.days} days before"
+
 
 def _num(value) -> float:
     return float(value or 0)
@@ -914,6 +1058,9 @@ def _targets(db: Session, period: Period, invoices: list[dict], series: list[dic
     default_month_target = _setting_number(db, TARGET_MONTH_KEY)
     overrides = {k: _setting_number(db, TARGET_MONTH_PREFIX + k) for k in period.month_keys}
     resolved = [v if v is not None else default_month_target for v in overrides.values()]
+    # A date range takes each month's target for the days of it inside the range.
+    shares = [period.month_share(period.first_month.shift(i)) for i in range(period.months)]
+    resolved = [v * sh if v is not None else None for v, sh in zip(resolved, shares)]
     known = [v for v in resolved if v is not None]
     period_target = round(sum(known), 2) if known else None
     fy_first, fy_last, fy_label = fy_for(period.anchor)
@@ -1180,7 +1327,7 @@ def _margin(period: Period, invoices: list[dict], deployed: list[dict],
         if d["ctc"] is None or d["ctc"] <= 0:
             missing_ctc += 1
             continue
-        cost_by[d["customer_id"]] += d["ctc"] / 12 * period.months * frac
+        cost_by[d["customer_id"]] += d["ctc"] / 12 * period.cost_months * frac
     rows = []
     for cid in set(billed_by) | set(cost_by):
         b, c = billed_by.get(cid, 0.0), cost_by.get(cid, 0.0)
@@ -1239,7 +1386,7 @@ def _by_project(period: Period, invoices: list[dict], deployed: list[dict],
         if d["ctc"] is None or d["ctc"] <= 0:
             missing += 1
             continue
-        cost[pid] += d["ctc"] / 12 * period.months * frac
+        cost[pid] += d["ctc"] / 12 * period.cost_months * frac
     rows = []
     for pid in set(billed) | set(cost):
         b, c = billed.get(pid, 0.0), cost.get(pid, 0.0)
@@ -1306,7 +1453,7 @@ def _by_employee(period: Period, invoices: list[dict], deployed: list[dict],
                                        "customer": d["customer"], "project": d["project"]})
         slot["frac"] += frac
         if d["ctc"] and d["ctc"] > 0:
-            slot["cost"] += d["ctc"] / 12 * period.months * frac
+            slot["cost"] += d["ctc"] / 12 * period.cost_months * frac
     missing = sum(1 for v in by_emp.values() if not v["ctc"])
     rows = []
     for eid in set(billed) | set(by_emp):
@@ -1714,9 +1861,11 @@ def revenue_report(db: Session, month_raw: str | None = None, today: date | None
     explicit_project = project_id
     # 2 Nov 2026 — a branch becomes the tuple of its projects (see `scope_projects`).
     project_id = scope_projects(db, customer_id, project_id, branch_id)
-    invoices = _invoices_in_window(db, window_start, period.end, customer_id, project_id)
+    invoices = _invoices_in_window(db, window_start, period.end, customer_id, project_id,
+                                   basis=period.basis)
     payments = _payments_in_window(db, window_start, period.end, customer_id, project_id,
-                                   branch_id=branch_id if not explicit_project else None)
+                                   branch_id=branch_id if not explicit_project else None,
+                                   basis=period.basis)
     open_rows = _open_invoices(db, period.end, customer_id, project_id)
 
     headline = _headline(period, invoices, payments, open_rows)
@@ -1752,7 +1901,7 @@ def revenue_report(db: Session, month_raw: str | None = None, today: date | None
         # 8 Nov 2026 — False: the UI hides people cost, margin and net profit.
         "track_people_cost": track_cost,
         # `month` stays the anchor month so the UI's month control round-trips.
-        "month": period.anchor.key,
+        "month": period.param,
         "period": period.kind,
         "period_key": period.key,
         "period_start": period.start.isoformat(),

@@ -337,6 +337,20 @@ def period_target(db: Session, role: str, period: Period) -> tuple[float | None,
     if period.kind == "month":
         value, source = quarter_target(db, role, quarter_of(period.anchor))
         return (round(value / 3, 2) if value is not None else None), source
+    if period.kind == "custom":
+        # A date range: a third of the quarter's target per month, for the days
+        # of each month inside the range.
+        total, known, sources = 0.0, 0, set()
+        for i in range(period.months):
+            m = period.first_month.shift(i)
+            value, source = quarter_target(db, role, quarter_of(m))
+            if value is not None:
+                total += value / 3 * period.month_share(m)
+                known += 1
+            sources.add(source)
+        if known == 0:
+            return None, "none"
+        return round(total, 2), ("quarter" if "quarter" in sources else "default")
     total = 0.0
     sources: set[str] = set()
     known = 0
@@ -614,7 +628,7 @@ def hiring_dashboard(db: Session, month_raw: str | None = None, period_raw: str 
         "as_of": today.isoformat(),
         "period": {
             "kind": period.kind, "key": period.key, "label": period.label,
-            "short_label": period.short_label, "anchor_month": period.anchor.key,
+            "short_label": period.short_label, "anchor_month": period.param,
             "start": period.start.isoformat(), "end": period.end.isoformat(),
             "months": period.months, "is_current": period.contains(today),
             "comparison_label": period.comparison_label,

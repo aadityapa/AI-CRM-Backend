@@ -265,6 +265,12 @@ def billing_tracker(db: Session, f: TrackerFilters, *, export: bool = False) -> 
         projects[pid] = (pname, cid)
         proj_branch[pid] = bid
         proj_opp[pid] = oid
+    # Rupees per unit for projects that bill in another currency (0174).
+    try:
+        from services.currency import planning_rates
+        proj_fx = planning_rates(db, list(projects))
+    except Exception:  # noqa: BLE001
+        proj_fx = {}
     po_cust: dict[int, int] = {}
     po_branch: dict[int, int | None] = {}
     po_number: dict[int, str] = {}
@@ -376,8 +382,16 @@ def billing_tracker(db: Session, f: TrackerFilters, *, export: bool = False) -> 
                             irn_recorded_at=inv.irn_recorded_at if inv is not None else None)
         since_day = since.date() if hasattr(since, "date") and callable(since.date) else since
         waiting = (today - since_day).days if isinstance(since_day, date) else None
-        amount = float(inv.grand_total or 0) if inv is not None else float(rest or 0) if rest is not None else None
+        # 18 Dec 2026 — the tracker is in rupees: a dollar invoice / sheet is
+        # read at its exchange rate (a Proforma at the Settings rate).
+        from services import currency as _cur
+        fx = float(_cur.books_factor(inv)) if inv is not None else 1.0
+        if inv is None and rest is not None and pid:
+            fx = float(proj_fx.get(pid) or 1)
+        rest_inr = round(float(rest) * fx, 2) if rest is not None else None
+        amount = round(float(inv.grand_total or 0) * fx, 2) if inv is not None else rest_inr
         return {
+            "currency": (_cur.currency_of(inv) if inv is not None else None) if fx != 1.0 else None,
             "branch_id": bid, "branch": branch_names.get(bid) if bid else None,
             "po_id": po_id, "po_number": po_number.get(po_id) if po_id else None,
             "owner_id": owner, "owner": owner_names.get(owner) if owner else None,
@@ -385,7 +399,7 @@ def billing_tracker(db: Session, f: TrackerFilters, *, export: bool = False) -> 
             "late_bucket": late_bucket(late_days) if late_days is not None else None,
             "waiting_days": max(0, waiting) if waiting is not None and st != "paid" else None,
             "amount": amount,
-            "tds_pending": tds_open.get(inv.id) if inv is not None else None,
+            "tds_pending": (round(tds_open[inv.id] * fx, 2) if inv is not None and inv.id in tds_open else None),
             "split": bool(part) or rest is not None,
             "key": (f"ts:{ts.id}:{inv.id}" if ts is not None and inv is not None
                     else f"ts:{ts.id}:rest" if ts is not None and rest is not None
@@ -393,7 +407,7 @@ def billing_tracker(db: Session, f: TrackerFilters, *, export: bool = False) -> 
             # 0141 — "Part 2" of a sheet split across POs; the unbilled rest of a
             # split sheet is its own row ("Rest to bill").
             "part_label": (f"Part {part}" if part else "Rest to bill" if rest is not None else None),
-            "rest_to_bill": rest,
+            "rest_to_bill": rest_inr,
             "stage": st, "stage_label": STAGE_LABELS[st], "overdue": overdue,
             "customer_id": cid, "customer": cust_names.get(cid),
             "project_id": pid, "project": pname,
@@ -411,9 +425,9 @@ def billing_tracker(db: Session, f: TrackerFilters, *, export: bool = False) -> 
             "due_date": inv.due_date.isoformat() if inv is not None and inv.due_date else None,
             # The due date the date filter / days late use (own, else invoice date + 30).
             "effective_due": eff_due.isoformat() if eff_due else None,
-            "sub_total": float(inv.sub_total or 0) if inv is not None else rest,
-            "grand_total": float(inv.grand_total or 0) if inv is not None else None,
-            "balance": float(inv.balance_amount or 0) if inv is not None else None,
+            "sub_total": round(float(inv.sub_total or 0) * fx, 2) if inv is not None else rest_inr,
+            "grand_total": round(float(inv.grand_total or 0) * fx, 2) if inv is not None else None,
+            "balance": round(float(inv.balance_amount or 0) * fx, 2) if inv is not None else None,
             "payment_status": _status(inv.payment_status) if inv is not None else None,
             "customer_approved_at": inv.customer_approved_at.isoformat()
             if inv is not None and inv.customer_approved_at else None,
