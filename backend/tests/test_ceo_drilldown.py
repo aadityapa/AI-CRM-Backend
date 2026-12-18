@@ -191,9 +191,14 @@ def test_every_finance_tile_opens_a_list_that_adds_up_to_it(book):
     assert {k["key"]: k for k in rec["kpis"]}["received_ex"]["value"] == pytest.approx(money["received_ex"], abs=0.05)
     due = _page(book, "billed", scope="due")
     drows = due["tables"][0]["rows"]
-    assert due["title"] == "Total Due" and all(r["total_due"] > 0 for r in drows)
-    assert round(sum(r["total_due"] for r in drows), 2) == pytest.approx(money["total_due"], abs=0.05)
-    assert due["tables"][1]["key"] == "on_account"
+    # 18 Dec 2026: Due = the Customer Ledger's balance (cash still to collect); an invoice
+    # with only its TDS certificate pending is in its own table, not in Due.
+    assert due["title"] == "Due" and all(r["due_balance"] > 0 for r in drows)
+    assert round(sum(r["due_balance"] for r in drows), 2) == pytest.approx(money["due_balance"], abs=0.05)
+    assert money["due_balance"] + money["tds_cert_pending"] == pytest.approx(money["total_due"], abs=0.05)
+    certs = next(t for t in due["tables"] if t["key"] == "tds_certificates")["rows"]
+    assert round(sum(r["tds_cert_pending"] for r in certs), 2) == pytest.approx(money["tds_cert_pending"], abs=0.05)
+    assert due["tables"][2]["key"] == "on_account"
 
 
 def test_ready_to_bill_lists_the_sheets_behind_the_tile(book):

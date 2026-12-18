@@ -207,3 +207,17 @@ def test_an_invoice_reaches_due_only_after_customer_approval_15_dec():
                                      0.0, None, 0.10)["total_due"] == 118000
     paid_early = money_split.invoice_money({**inv, "balance": 18000}, 100000.0, None, 0.10)
     assert paid_early["total_due"] == 18000 and paid_early["awaiting_approval"] == 0
+
+
+def test_due_balance_is_the_ledger_balance_18_dec():
+    """18 Dec 2026: Due the Customer Ledger's way — TDS already deducted is settled;
+    only its certificate is pending."""
+    from services.money_split import invoice_money
+    inv = {"sub_total": 100000, "grand_total": 118000, "balance": 0, "status": "Paid", "customer_approved": True}
+    paid = invoice_money(inv, 108000, {"amount": 10000, "received": 0}, 0.10)
+    assert paid["due_balance"] == 0 and paid["tds_cert_pending"] == 10000 and paid["total_due"] == 10000
+    open_ = invoice_money({**inv, "balance": 118000, "status": "Unpaid"}, 0.0, None, 0.10)
+    assert open_["due_balance"] == 118000 and open_["tds_cert_pending"] == 0
+    waiting = invoice_money({**inv, "balance": 118000, "status": "Unpaid", "customer_approved": False}, 0.0, None, 0.10)
+    assert waiting["due_balance"] == 0 and waiting["awaiting_approval"] == 118000
+

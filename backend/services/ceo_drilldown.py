@@ -627,10 +627,22 @@ DUE_COLUMNS = [
     col("employee", "Employee", link="employee_link"), col("po_number", "PO", link="po_link", hidden=True),
     col("revenue_inc", "Invoice value (Inc Tax)", "money"),
     col("received_bank", "Received in bank", "money"), col("received_tds", "TDS certificate received", "money"),
-    col("due_bank", "Due in bank", "money"), col("due_tds", "TDS certificate due", "money"),
-    col("expected_tds", "of which TDS assumed", "money", hidden=True),
-    col("total_due", "Total Due", "money"), col("due_ex", "Due (Ex. Tax)", "money", hidden=True),
+    col("tds", "TDS deducted", "money"),
+    col("due_balance", "Due", "money"),
+    col("expected_tds", "of which TDS likely", "money"),
+    col("due_bank", "Due in bank after TDS", "money", hidden=True),
+    col("due_ex", "Due (Ex. Tax)", "money", hidden=True),
     col("due_date", "Due date", "date"), col("days_late", "Days late", "days"),
+    col("stage_label", "Where it stands", "badge"),
+]
+
+TDS_CERT_COLUMNS = [
+    col("invoice", "Invoice", link="link"), col("invoice_date", "Invoice date", "date"),
+    col("work_month", "Work month"), col("customer", "Customer", link="customer_link"),
+    col("employee", "Employee", link="employee_link"),
+    col("revenue_inc", "Invoice value (Inc Tax)", "money"), col("received_bank", "Received in bank", "money"),
+    col("tds", "TDS deducted", "money"), col("received_tds", "TDS certificate received", "money"),
+    col("tds_cert_pending", "TDS certificate pending", "money"),
     col("stage_label", "Where it stands", "badge"),
 ]
 
@@ -766,19 +778,24 @@ ON_ACCOUNT_COLUMNS = [
 
 
 def _due_page(db, period: Period, all_rows: list[dict], money: dict, customer_id, project_id) -> dict:
-    rows = [r for r in all_rows if float(r.get("total_due") or 0) > 0.005]
-    rows.sort(key=lambda r: (-r["days_late"], -float(r.get("total_due") or 0)))
-    total, bank, tds = _sum(rows, "total_due"), _sum(rows, "due_bank"), _sum(rows, "due_tds")
+    """18 Dec 2026 (user ask): Due = the Customer Ledger's balance — cash still to
+    collect. An invoice whose bank amount is in and only the TDS certificate
+    (Form 16A) is awaited is NOT due; those are listed in their own table."""
+    rows = [r for r in all_rows if float(r.get("due_balance") or 0) > 0.005]
+    rows.sort(key=lambda r: (-r["days_late"], -float(r.get("due_balance") or 0)))
+    cert_rows = [r for r in all_rows if float(r.get("tds_cert_pending") or 0) > 0.005]
+    cert_rows.sort(key=lambda r: -float(r.get("tds_cert_pending") or 0))
+    due, cert = _sum(rows, "due_balance"), _sum(cert_rows, "tds_cert_pending")
     expected, due_ex = _sum(rows, "expected_tds"), _sum(rows, "due_ex")
     late_rows = [r for r in rows if r["days_late"] > 0]
-    late = _sum(late_rows, "total_due")
+    late = _sum(late_rows, "due_balance")
     for r in rows:
         r["segment"] = r["late_bucket"] or "not_due"
     try:
         with db.begin_nested():
             on_account = _on_account_rows(db, customer_id, project_id)
     except Exception:  # noqa: BLE001 — the receipts list is extra; the invoices must still list
-        logger.warning("on-account receipts for the Total Due page failed", exc_info=True)
+        logger.warning("on-account receipts for the Due page failed", exc_info=True)
         on_account = []
     unmapped = _sum(on_account, "on_account")
     rate = money.get("tds_rate_pct", 10)
@@ -786,49 +803,52 @@ def _due_page(db, period: Period, all_rows: list[dict], money: dict, customer_id
     waiting = [r for r in all_rows if float(r.get("awaiting_approval") or 0) > 0.005]
     waiting_amt = _sum(waiting, "awaiting_approval")
     return {
-        "title": "Total Due",
-        "question": f"Every invoice of {period.label} with money still to come — cash in the bank and TDS certificates",
+        "title": "Due",
+        "question": f"Every invoice of {period.label} with money still to collect — the Customer Ledger's balance",
         "kpis": [
-            kpi("total_due", "Total Due", total, tone="danger" if total else "success",
-                sub=f"{len(rows)} invoices · {len({r['customer_id'] for r in rows})} customers",
-                go={"segments": [], "sort": "total_due"}),
-            kpi("due_bank", "Due in bank", bank, tone="warning" if bank else "success",
-                sub="cash still to come", go={"segments": [], "where": "due_bank", "sort": "due_bank"}),
-            kpi("due_tds", "TDS certificates due", tds, tone="warning" if tds else "success",
-                sub=(f"{_compact(expected)} assumed at {rate:g}% — no TDS booked yet" if expected else "TDS booked, Form 16A pending"),
-                go={"segments": [], "where": "due_tds", "sort": "due_tds"}),
-            kpi("due_ex", "Due (Ex. Tax)", due_ex, tone="warning" if due_ex else "success",
-                sub="the same, before GST", go={"segments": [], "where": "due_ex", "sort": "due_ex"}),
+            kpi("due_balance", "Due", due, tone="danger" if due else "success",
+                sub=f"{len(rows)} invoices · {len({r['customer_id'] for r in rows})} customers · the Customer Ledger's balance",
+                go={"segments": [], "sort": "due_balance"}),
             kpi("late", "Past the due date", late, tone="danger" if late else "success",
                 sub=f"{len(late_rows)} invoices", go={"segments": [k for k, _l, _t in LATE_BUCKETS if k != "not_due"],
                                                        "sort": "days_late"}),
+            kpi("expected_tds", "Of which TDS likely to be deducted", expected, tone="neutral",
+                sub=f"assumed at {rate:g}% — no TDS booked on these yet",
+                go={"segments": [], "where": "expected_tds", "sort": "expected_tds"}),
+            kpi("tds_cert_pending", "TDS certificates pending", cert, tone="warning" if cert else "success",
+                sub=f"{len(cert_rows)} invoices · TDS deducted, Form 16A not in — not in Due"),
+            kpi("due_ex", "Due (Ex. Tax)", due_ex, tone="warning" if due_ex else "success",
+                sub="the same, before GST", go={"segments": [], "where": "due_ex", "sort": "due_ex"}),
             kpi("unmapped", "Received, not mapped", unmapped, tone="warning" if unmapped else "neutral",
-                sub=f"really owed ≈ {_compact(max(0.0, total - unmapped))}" if unmapped else "nothing waiting in Received Amount"),
+                sub=f"really owed ≈ {_compact(max(0.0, due - unmapped))}" if unmapped else "nothing waiting in Received Amount"),
             kpi("awaiting_approval", "Awaiting customer approval", waiting_amt, tone="neutral",
-                sub=(f"{len(waiting)} invoices — not in Total Due until Sales confirms" if waiting
+                sub=(f"{len(waiting)} invoices — not in Due until Sales confirms" if waiting
                      else "every invoice is approved by the customer")),
         ],
         "charts": [],
-        "segments": segments(rows, LATE_BUCKETS, "total_due"),
+        "segments": segments(rows, LATE_BUCKETS, "due_balance"),
         "default_segment": None,
         "tables": [
-            table("invoices", "Invoices with money still to come", DUE_COLUMNS, _strip(rows),
-                  subtitle="The Total Due column adds up to the tile on the Dashboard."),
+            table("invoices", "Invoices with money still to collect", DUE_COLUMNS, _strip(rows),
+                  subtitle="The Due column adds up to the card on the Dashboard and to the Customer Ledger's balance."),
+            table("tds_certificates", "Paid in the bank — only the TDS certificate (Form 16A) is pending",
+                  TDS_CERT_COLUMNS, _strip(cert_rows),
+                  subtitle="Not in Due: the customer deducted this TDS. Map the Form 16A in Received TDS when it comes."),
             table("on_account", "Received but not yet mapped to an invoice", ON_ACCOUNT_COLUMNS, _strip(on_account),
                   subtitle="Map these in Received Amount — until then the invoices above still read as due."),
         ],
         "related": [{"metric": "billed", "label": "Revenue — every invoice"},
                     {"metric": "billed", "scope": "received", "label": "Received (Ex. Tax)"},
                     {"metric": "overdue", "label": "Overdue — every year"}],
-        "notes": ["Invoices of the period (by WORK month). Tax invoices only.",
-                  "An invoice counts in Total Due only once Sales has confirmed the customer approved it "
+        "notes": ["Invoices of the period. Tax invoices only.",
+                  "Due = the invoice's open balance: invoice value − cash received − TDS the customer deducted − any "
+                  "'Settle in full' adjustment. This is the Balance column of Reports ▸ Customer Ledger ▸ Customer approved.",
+                  "An invoice counts in Due only once Sales has confirmed the customer approved it "
                   "(or money is already in) — until then it is listed under Awaiting customer approval.",
-                  "Total Due = Due in bank + TDS certificates due. Due in bank = invoice value − TDS − cash received. "
-                  "TDS certificates due = TDS − Form 16A received.",
-                  f"An open invoice with no TDS booked is assumed to carry TDS at {rate:g}% of its value before GST "
-                  "(Settings ▸ Finance ▸ TDS rate). Book the real TDS on the invoice to replace the assumption.",
-                  "Overdue on the Dashboard is a different list: every open invoice of ANY year past its due date, "
-                  "counted on the open balance (TDS already deducted is not in it)."]
+                  "TDS the customer has deducted is not money they will pay — it is followed as TDS certificates pending "
+                  "until the Form 16A is mapped in Received TDS.",
+                  f"An open invoice with no TDS booked will probably be paid less TDS at {rate:g}% of its value before GST; "
+                  "that part is shown as 'of which TDS likely to be deducted' and is still inside Due until it is booked."]
                  + _scope_note(customer_id, project_id),
     }
 

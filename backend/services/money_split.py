@@ -65,10 +65,15 @@ KEYS = ("revenue_ex", "revenue_inc", "receivable_bank", "receivable_tds", "recei
         "received_ex", "due_ex", "awaiting_approval", "awaiting_approval_ex",
         # 18 Dec 2026 — revenue of invoices the customer has approved (the Customer
         # Ledger's "Customer approved" view): value before GST / with GST.
-        "approved_ex", "approved_inc")
+        "approved_ex", "approved_inc",
+        # 18 Dec 2026 (later) — Due the way the Customer Ledger counts it:
+        # `due_balance` = the invoice's open balance (cash still to collect; TDS the
+        # customer already deducted is settled) and `tds_cert_pending` = TDS deducted
+        # whose Form 16A has not come. due_balance + tds_cert_pending = total_due.
+        "due_balance", "tds_cert_pending")
 
 #: The keys that move to "awaiting approval" while the customer has not approved.
-DUE_KEYS = ("due_bank", "due_tds", "total_due", "due_ex", "expected_tds")
+DUE_KEYS = ("due_bank", "due_tds", "total_due", "due_ex", "expected_tds", "due_balance", "tds_cert_pending")
 
 
 def is_customer_approved(inv: dict) -> bool:
@@ -158,6 +163,8 @@ def invoice_money(inv: dict, cash: float, tds: dict | None, rate: float,
         "received_bank": cash, "received_tds": min(tds_in, rec_tds),
         "due_bank": due_bank, "due_tds": due_tds, "total_due": due_bank + due_tds,
         "expected_tds": expected,
+        "due_balance": due_bank + expected,
+        "tds_cert_pending": max(0.0, due_tds - expected),
         "awaiting_approval": 0.0, "awaiting_approval_ex": 0.0,
         "approved_ex": ex if is_customer_approved(inv) else 0.0,
         "approved_inc": inc if is_customer_approved(inv) else 0.0,
