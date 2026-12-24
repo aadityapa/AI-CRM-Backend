@@ -8,8 +8,9 @@ Every role now holds its own permissions:
 * a CUSTOM role (`models.custom_roles.CustomRole`, unchanged).
 
 `effective_access` merges the configured roles a user HOLDS (higher rung wins
-per tab; sub-tabs one role shows stay shown), then the per-user override
-(Users ▸ Edit tab access) wins on top. A user none of whose roles is
+per tab; sub-tabs one role shows stay shown), then the person's own tab
+exceptions (Users ▸ Manage ▸ Roles & tabs, `services/tab_exceptions`) apply:
+extra tabs are added, hidden ones are taken away — hide always wins. A user none of whose roles is
 configured is unrestricted — the endpoints' own role lists decide, exactly as
 for an untemplated user before. Admin / CEO always resolve to FULL.
 
@@ -24,8 +25,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from models import CustomRole, UserProfile
-from services import access_registry
-from services.users_admin import _decode_tab_access, get_field_access
+from services import access_registry, tab_exceptions
+from services.users_admin import get_field_access
 
 
 def _strip_removed_keys(tab_access, field_access) -> tuple[dict, dict]:
@@ -195,7 +196,8 @@ def effective_access(db: Session, user_id: int, roles: set[str]) -> dict:
     """
     if roles & {"Admin", "CEO"}:
         return {"full": True, "template_id": None, "tabs": {}, "fields": {},
-                "visible_tabs": None, "actions": None, "source": "admin"}
+                "visible_tabs": None, "actions": None, "source": "admin",
+                "hidden": [], "added": [], "iv_decides": False}
 
     profile = db.execute(
         select(UserProfile).where(UserProfile.user_id == user_id)
@@ -205,15 +207,26 @@ def effective_access(db: Session, user_id: int, roles: set[str]) -> dict:
     restricted = bool(tabs)
     source = "role" if restricted else "role_default"
 
-    # Per-user override (legacy list/dict) wins per tab/field. Granted as
-    # "create": the old Users modal was a binary show/hide — a tab it granted
-    # carried FULL access under the old single write level.
-    override_tabs = _decode_tab_access(profile.tab_access) if profile else None
-    if override_tabs is not None:
-        for k in override_tabs:
-            tabs[_bare_tab_key(k)] = "create"
+    # The roles name an Interview Platform tab → they decide that whole platform.
+    iv_decides = any(k.startswith("iv:") for k in tabs)
+    ex = tab_exceptions.parse(profile.tab_access) if profile else None
+    hidden: list[str] = []
+    added: list[str] = []
+    if ex is not None:
+        for k, mode in ex["add"].items():
+            if k not in tabs:
+                added.append(k)
+            tabs[k] = tab_exceptions.higher(tabs.get(k), mode)
         source = "override" if source == "role_default" else "role+override"
-        restricted = True
+        if ex["legacy"]:
+            # The old list: every tab in it at full level, and a login whose
+            # roles are not configured is restricted to the list — unchanged
+            # until Admin / CEO saves this person's tabs again.
+            restricted = True
+            iv_decides = iv_decides or any(k.startswith("iv:") for k in ex["add"])
+        hidden = list(ex["hide"])
+        for k in hidden:
+            tabs.pop(k, None)
     override_fields = get_field_access(db, user_id) if profile else None
     if override_fields:
         for tab, flist in override_fields.items():
@@ -222,10 +235,14 @@ def effective_access(db: Session, user_id: int, roles: set[str]) -> dict:
             for f in (flist or []):
                 fields[bare][f] = "edit"
 
-    if restricted:
+    if restricted or tabs:
         # A page's own links must not 403: Customers / Invoices open the branch
         # page (Received Amount lives there) — `IMPLIED_TABS`.
-        tabs = access_registry.with_implied_tabs(tabs)
+        tabs = {k: m for k, m in access_registry.with_implied_tabs(tabs).items() if k not in hidden}
+    for key in hidden:
+        tab, _, section = key.partition("/")
+        if section:
+            tab_exceptions.hide_subtab(fields.setdefault(tab, {}), tab, section)
     visible_tabs = sorted(tabs.keys()) if restricted else None
     return {
         "full": False,
@@ -236,12 +253,19 @@ def effective_access(db: Session, user_id: int, roles: set[str]) -> dict:
         "visible_tabs": visible_tabs,   # None = role-based defaults (no restriction)
         "actions": actions,
         "source": source,
+        # This person's own exceptions (24 Dec 2026). `hidden` is refused by the
+        # menu and by every gate; `added` tabs open whatever the role lists say.
+        "hidden": hidden,
+        "added": sorted(added),
+        "iv_decides": iv_decides,
     }
 
 
 def can_edit_tab(access: dict, tab: str) -> bool:
     if access.get("full"):
         return True
+    if tab_exceptions.is_hidden(access, _bare_tab_key(tab)):
+        return False
     if access.get("visible_tabs") is None:
         return True   # unrestricted (role defaults)
     bare = _bare_tab_key(tab)
@@ -252,7 +276,11 @@ def can_edit_tab(access: dict, tab: str) -> bool:
 
 
 def can_view_tab(access: dict, tab: str) -> bool:
-    if access.get("full") or access.get("visible_tabs") is None:
+    if access.get("full"):
+        return True
+    if tab_exceptions.is_hidden(access, _bare_tab_key(tab)):
+        return False
+    if access.get("visible_tabs") is None:
         return True
     bare = _bare_tab_key(tab)
     return bare in access.get("tabs", {})

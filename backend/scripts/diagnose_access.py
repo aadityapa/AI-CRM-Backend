@@ -76,6 +76,8 @@ def diagnose(db, needle: str, tab: str | None) -> None:
         print("    visible_tabs=None → UNRESTRICTED (role defaults decide everything)")
     else:
         print(f"    visible_tabs={acc['visible_tabs']}")
+        if acc["hidden"]:
+            print(f"    hidden for this login only: {acc['hidden']}")
         hidden = sorted(set(TABS) - set(acc["tabs"]))
         if hidden:
             print(f"    hidden tabs: {hidden}")

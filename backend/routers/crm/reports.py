@@ -11,7 +11,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, gated_read, get_crm_db, role_required, subtab_gate
+from crm_deps import CurrentUser, any_crm_role, gated_read, get_crm_db, not_hidden, role_required, subtab_gate
 from models import AppSetting
 from schemas.common import envelope
 from services import reports as svc
@@ -57,6 +57,13 @@ INVOICE_SUMMARY_READ = subtab_gate("reports", "invoice_summary", FINANCE_VIEW)
 #: Sales Head) + Finance + Admin / CEO by role; a role's "Candidate Billing Data"
 #: tick admits anyone else.
 CANDIDATE_BILLING_READ = subtab_gate("reports", "candidate_billing", FINANCE_VIEW)
+
+
+#: RMG Productivity (24 Dec 2026, user rule: "only RMG & Admin, CEO") — by ROLE;
+#: no role tick widens it (a GM / Sales / TA login is refused here too).
+RMG_PRODUCTIVITY = not_hidden("reports/rmg_productivity", role_required("RMG"))
+#: Who may SET targets for the TA team (24 Dec 2026) — the same people, by role.
+TA_TARGETS_SET = role_required("RMG")
 
 
 def _respond(rows: list[dict], format: str | None, filename: str):
@@ -129,6 +136,126 @@ def recruiter_productivity_report(
         return rows_to_csv([{k: v for k, v in r.items() if k not in hidden} for r in rows],
                            "recruiter_productivity_report.csv")
     return envelope(rows, meta=meta)
+
+
+# ------------------------------------------------------------ targets for the TA team
+
+class TaTargetMonthIn(BaseModel):
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    #: {figure: {day | week | month: whole number}}
+    targets: dict[str, dict[str, int | None]] = Field(default_factory=dict)
+
+
+class TaTargetsIn(BaseModel):
+    user_ids: list[int] = Field(min_length=1, max_length=200)
+    #: One entry per month, no gap; an empty `targets` = no target that month.
+    months: list[TaTargetMonthIn] = Field(min_length=1, max_length=12)
+    #: True: the last month's target carries on; False: afterwards what they had before.
+    until_changed: bool = True
+
+
+@router.get("/ta-targets")
+@_rl.limit(REPORT_RATE)
+def ta_targets_board(
+    request: Request,
+    view: str = Query("day", description="day | week | month | quarter | year"),
+    day: date | None = Query(None, description="Any day in the period; blank = today"),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(any_crm_role),
+):
+    """RMG / GM / Admin / CEO: every TA. A TA: their own row. Others: 403 (in the service)."""
+    from services import ta_targets
+    return envelope(ta_targets.board(db, user, view, day))
+
+
+@router.get("/ta-targets/mine")
+def ta_targets_mine(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(any_crm_role)):
+    from services import ta_targets
+    return envelope(ta_targets.mine(db, user))
+
+
+@router.put("/ta-targets")
+def ta_targets_save(payload: TaTargetsIn, db: Session = Depends(get_crm_db),
+                    user: CurrentUser = Depends(TA_TARGETS_SET)):
+    from services import ta_targets
+    data = ta_targets.save(db, user, payload.user_ids, [m.model_dump() for m in payload.months], payload.until_changed)
+    db.commit()
+    return envelope(data, message=data["message"])
+
+
+# ------------------------------------------------------------ RMG productivity
+
+class RmgEntryIn(BaseModel):
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    #: Whose report — Admin / CEO only; blank = the caller's own.
+    person_id: int | None = Field(default=None, ge=1)
+    numbers: dict[str, int | None] = Field(default_factory=dict)
+    notes: dict[str, str | None] = Field(default_factory=dict)
+
+
+@router.get("/rmg-productivity")
+@_rl.limit(REPORT_RATE)
+def rmg_productivity(
+    request: Request,
+    month: str | None = Query(None, description="YYYY-MM; blank = this month"),
+    person_id: int | None = Query(None, ge=1, description="One RMG person; blank = the whole team"),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(RMG_PRODUCTIVITY),
+):
+    from services import rmg_productivity as rp
+    return envelope(rp.report(db, month, person_id, user))
+
+
+@router.get("/rmg-productivity/details")
+@_rl.limit(REPORT_RATE)
+def rmg_productivity_details(
+    request: Request,
+    metric: str = Query(...),
+    month: str | None = Query(None),
+    person_id: int | None = Query(None, ge=1),
+    scope: str = Query("month", description="month | previous | to_date"),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(RMG_PRODUCTIVITY),
+):
+    """The records behind one figure — the same list it was counted from."""
+    from services import rmg_productivity as rp
+    return envelope(rp.details(db, metric, month, person_id, scope))
+
+
+@router.get("/rmg-productivity/attention")
+def rmg_productivity_attention(db: Session = Depends(get_crm_db),
+                               user: CurrentUser = Depends(RMG_PRODUCTIVITY)):
+    from services import rmg_productivity as rp
+    return envelope(rp.attention(db, user))
+
+
+@router.put("/rmg-productivity/entry")
+def rmg_productivity_entry(payload: RmgEntryIn, db: Session = Depends(get_crm_db),
+                           user: CurrentUser = Depends(RMG_PRODUCTIVITY)):
+    """Figures and notes Orbit does not hold, typed by RMG for a month."""
+    from services import rmg_productivity as rp
+    data = rp.save_entry(db, user, payload.month, payload.person_id, payload.numbers, payload.notes)
+    db.commit()
+    return envelope(data, message="Saved in the report")
+
+
+@router.get("/rmg-productivity/export.xlsx")
+@_rl.limit(REPORT_RATE)
+def rmg_productivity_export(
+    request: Request,
+    month: str | None = Query(None),
+    person_id: int | None = Query(None, ge=1),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(RMG_PRODUCTIVITY),
+):
+    from services import rmg_productivity as rp
+    from services.ist import now_ist
+    today = now_ist().date()
+    book = rp.build(db, rp.M.parse(month, today), today=today)
+    rp.check_person(book, person_id)
+    return Response(rp.workbook(book, person_id),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="RMG-Productivity-{book.month.key}.xlsx"'})
 
 
 @router.get("/invoice-summary")

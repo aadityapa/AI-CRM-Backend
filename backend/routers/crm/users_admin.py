@@ -84,7 +84,7 @@ def get_user_tab_access(user_id: int,
                         user: CurrentUser = Depends(admin_only)):
     tabs = svc.get_tab_access(db, user_id)
     fields = svc.get_field_access(db, user_id)
-    return envelope(data={"user_id": user_id, "tab_access": tabs, "field_access": fields},
+    return envelope(data={**svc.access_page(db, user_id), "tab_access": tabs, "field_access": fields},
                     message="Tab access")
 
 
@@ -93,6 +93,15 @@ def set_user_tab_access(user_id: int, payload: TabAccessIn,
                         db: Session = Depends(get_crm_db),
                         user: CurrentUser = Depends(admin_only)):
     before = audit.snapshot(db, user_id)
+    if {"add", "hide"} & payload.model_fields_set:
+        page = svc.set_tab_exceptions(db, user_id, payload.add, payload.hide)
+        audit.record(db, actor=user, action="user.tab_access", target_user_id=user_id,
+                     before=before, after=audit.snapshot(db, user_id))
+        ex = page["exceptions"] or {"add": {}, "hide": []}
+        bits = [f"{len(ex['hide'])} hidden"] if ex["hide"] else []
+        bits += [f"{len(ex['add'])} extra"] if ex["add"] else []
+        return envelope(data=page, message="Tabs saved — " + (" · ".join(bits) or "same as their roles")
+                        + ". They see it within 5 minutes, or at once after a refresh.")
     updated = svc.set_tab_access(db, user_id, payload.tabs, payload.field_access)
     audit.record(db, actor=user, action="user.tab_access", target_user_id=user_id,
                  before=before, after=audit.snapshot(db, user_id))

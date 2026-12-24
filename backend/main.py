@@ -1922,9 +1922,10 @@ def _is_employee_only_username(username: str) -> bool:
 _REPORT_READER_CRM_ROLES = {"TA", "HR", "RMG", "Admin", "CEO"}
 
 
-def _screens_as_rmg_for_request(request: Request) -> bool:
+def _screens_as_rmg_for_request(request: Request, unless_hidden: str | None = None) -> bool:
     """True when the bearer may take the RMG screening decision (built-in RMG,
-    or a template / custom role holding the approval — e.g. GM). Never raises."""
+    or a template / custom role holding the approval — e.g. GM). Never raises.
+    `unless_hidden`: False when Admin / CEO switched that tab off for this login."""
     try:
         from crm_db import get_session_factory
         from crm_deps import get_current_user
@@ -1933,7 +1934,12 @@ def _screens_as_rmg_for_request(request: Request) -> bool:
     except Exception:
         return False
     try:
-        return bool(screens_as_rmg(session, get_current_user(request, session)))
+        user = get_current_user(request, session)
+        if unless_hidden:
+            from crm_deps import tab_hidden_for
+            if tab_hidden_for(session, user, unless_hidden):
+                return False
+        return bool(screens_as_rmg(session, user))
     except Exception:
         return False
     finally:
@@ -2142,7 +2148,7 @@ def _enforce_template_author(request: Request) -> None:
     try:
         _enforce_crm_roles(request, "RMG", tab="iv:templates", mode="edit")
     except HTTPException as exc:
-        if exc.status_code == 403 and _screens_as_rmg_for_request(request):
+        if exc.status_code == 403 and _screens_as_rmg_for_request(request, unless_hidden="iv:templates"):
             return
         raise
 

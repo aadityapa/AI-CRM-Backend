@@ -96,7 +96,9 @@ def _permits(db: Session, user):
     def allowed(tab: str, *needed_roles: str) -> bool:
         if is_admin:
             return True
-        if acc.get("visible_tabs") is not None:
+        if tab in (acc.get("hidden") or ()):
+            return False
+        if acc.get("visible_tabs") is not None or tab in (acc.get("tabs") or {}):
             return can_view_tab(acc, tab)
         return bool(roles & set(needed_roles))
 

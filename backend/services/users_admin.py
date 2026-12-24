@@ -147,6 +147,95 @@ def _tab_access_map(db: Session, user_ids: list[int]) -> dict[int, list[str] | N
     return out
 
 
+def tab_exceptions_map(db: Session, user_ids: list[int]) -> dict[int, dict | None]:
+    """`{user_id: {"add", "hide", "legacy"} | None}` — see services/tab_exceptions."""
+    from services.tab_exceptions import parse
+    if not user_ids:
+        return {}
+    rows = db.execute(
+        select(UserProfile.user_id, UserProfile.tab_access).where(UserProfile.user_id.in_(user_ids))
+    ).all()
+    return {uid: parse(raw) for uid, raw in rows}
+
+
+def access_page(db: Session, user_id: int) -> dict:
+    """Everything the Manage ▸ Roles & tabs page needs about one login: what the
+    roles give, this person's exceptions, and what they can open right now."""
+    from services import access_registry as reg
+    from services import tab_exceptions as tx
+    from services.access_templates import effective_access, role_grants
+    from services.custom_roles import custom_roles_by_user
+    from services.employee_scope import names_are_employee_only
+
+    _require_user_row(db, user_id)
+    builtin = _roles_map(db, [user_id]).get(user_id, [])
+    custom = sorted(custom_roles_by_user(db, [user_id]).get(user_id, []))
+    full = bool({"Admin", "CEO"} & set(builtin))
+    role_tabs, role_fields, _ = ({}, {}, None) if full else role_grants(db, user_id)
+    if role_tabs:
+        role_tabs = reg.with_implied_tabs(role_tabs)
+    acc = effective_access(db, user_id, set(builtin) | set(custom))
+    ex = tab_exceptions_map(db, [user_id]).get(user_id)
+    # Pages this login opens without a tab grant (role / membership / the RMG
+    # screening approval) — the menu shows them, so the page must tick them.
+    also_open = ["task-groups"] + (["my-leave"] if builtin and not full else [])
+    if not full:
+        from crm_deps import CurrentUser
+        from services.action_permissions import screens_as_rmg
+        from services.role_implications import with_implied
+        if screens_as_rmg(db, CurrentUser(id=user_id, username="", roles=set(with_implied({*builtin, *custom})))):
+            also_open += ["bench", "talent-pool"] + ([] if role_tabs else ["screening-desk", "careers-applications"])
+    # A list saved before 24 Dec 2026: the role's tabs missing from it are the
+    # ones Admin had most likely unticked — offered on the page, never assumed.
+    unticked = sorted(k for k in role_tabs if k not in ex["add"] and k not in tx.NOT_ALLOWED
+                      and k not in reg.IMPLIED_TABS) if ex and ex["legacy"] else []
+    return {
+        "user_id": user_id, "roles": builtin, "custom_roles": custom,
+        "full": full,
+        "employee_only": names_are_employee_only({*builtin, *custom}),
+        "role_configured": bool(role_tabs),
+        "role_tabs": role_tabs,
+        "also_open": also_open,
+        "role_iv_decides": any(k.startswith("iv:") for k in role_tabs),
+        "exceptions": ex,
+        "unticked_before": unticked,
+        "effective": {"tabs": acc["tabs"], "hidden": acc["hidden"], "restricted": acc["visible_tabs"] is not None},
+        "tabs": [
+            {"key": t["key"], "label": t["label"], "group": t["group"], "default_roles": t["default_roles"],
+             "subtabs": [{"key": k, "label": label,
+                          "off_in_role": reg.subtab_choice(role_fields.get(t["key"]), k) == "hide"}
+                         for k, label in tx.subtabs_of(t["key"]).items()]}
+            for t in reg.registry()["tabs"] if t["key"] not in tx.NOT_ALLOWED
+        ],
+        "hide_only": [{"key": k, "label": v} for k, v in tx.HIDE_ONLY_PAGES.items()],
+    }
+
+
+def set_tab_exceptions(db: Session, user_id: int, add: dict | None, hide: list | None) -> dict:
+    """Save what differs from the roles for this one login (nothing left → cleared).
+    Returns the fresh `access_page`."""
+    from services import access_registry as reg
+    from services.access_templates import role_grants
+    from services.tab_exceptions import clean
+
+    _require_user_row(db, user_id)
+    if {"Admin", "CEO"} & set(_roles_map(db, [user_id]).get(user_id, [])):
+        raise HTTPException(status_code=400, detail="Admin and CEO always see every tab — change their role instead.")
+    role_tabs, _, _ = role_grants(db, user_id)
+    try:
+        value = clean(add, hide, reg.with_implied_tabs(role_tabs) if role_tabs else {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    encoded = json.dumps(value) if value else None
+    profile = db.execute(select(UserProfile).where(UserProfile.user_id == user_id)).scalar_one_or_none()
+    if profile is None:
+        db.add(UserProfile(user_id=user_id, tab_access=encoded))
+    else:
+        profile.tab_access = encoded
+    db.commit()
+    return access_page(db, user_id)
+
+
 def get_tab_access(db: Session, user_id: int) -> list[str] | None:
     _require_user_row(db, user_id)
     raw = db.execute(
@@ -325,12 +414,14 @@ def list_users(db: Session, p: PageParams, *, status: str | None = None,
     from services.custom_roles import custom_roles_by_user
     customs = custom_roles_by_user(db, ids)
     last_login, pending = _optional_user_facts(db, ids)
+    exceptions = tab_exceptions_map(db, ids)
     linked = set(db.execute(select(Employee.user_id).where(Employee.user_id.in_(ids or [-1]))).scalars().all())
     users = []
     for r in rows:
         out = _user_out(dict(r), roles.get(r["id"], []), tabs.get(r["id"]),
                         custom_roles=customs.get(r["id"], []))
         out["last_login"] = last_login.get(r["id"])
+        out["tab_exceptions"] = exceptions.get(r["id"])
         out["must_change_password"] = r["id"] in pending
         out["has_employee"] = r["id"] in linked
         users.append(out)

@@ -124,6 +124,11 @@ EVENTS: list[dict] = [
      "description": "Sent on the 1st of each month to Admin/CEO: last month's billing, collections, "
                     "margin, target attainment and the alert list, with a link to Reports ▸ Revenue.",
      "default_roles": ["Admin", "CEO"]},
+    {"event": "ta.targets_set",
+     "label": "Targets set for a TA",
+     "description": "Sent to a TA when RMG (or Admin / CEO) sets, changes or removes their targets. "
+                    "Only the TA named receives it.",
+     "default_roles": ["TA"]},
     {"event": "requirement.ta_assigned",
      "label": "Position assigned to a TA",
      "description": "Sent to a TA when RMG / GM (or the Sales Head) assigns them to source a position — "

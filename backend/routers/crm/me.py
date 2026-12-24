@@ -57,7 +57,7 @@ def me(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_
             # Keep access.tabs bare for guards; expose crm:/iv: keys for the UI allow-list.
             tab_access = _legacy_ui_tab_keys(access["visible_tabs"])
     except Exception:
-        access = {"full": user.is_admin, "template_id": None, "tabs": {}, "fields": {},
+        access = {"hidden": [], "added": [], "full": user.is_admin, "template_id": None, "tabs": {}, "fields": {},
                   "visible_tabs": None, "actions": None, "source": "role_default"}
     try:
         # The approval buttons this user may press — computed by the SAME

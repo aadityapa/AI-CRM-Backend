@@ -44,6 +44,10 @@ class TabAccessIn(BaseModel):
     # Tab keys the user may see (e.g. ["crm:dashboard", "iv:ats"]).
     # null clears the override -> role-based defaults.
     tabs: list[str] | None = None
+    # 24 Dec 2026 — what differs from the person's roles. Sending either one
+    # saves the new format (`services/tab_exceptions`); `tabs` is the old list.
+    add: dict[str, str] | None = None
+    hide: list[str] | None = None
     # Optional per-tab field access: { "<tab_key>": ["field_a", ...] }.
     # A tab absent here = all its fields allowed.
     field_access: dict | None = None

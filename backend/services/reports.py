@@ -482,17 +482,6 @@ def _in_window(col, start: date | None, end: date | None, *, is_date: bool = Fal
     return conds
 
 
-def _owner_counts(db: Session, when_col, conds, *, is_date=False, extra=()) -> dict[int, int]:
-    """ta_owner_id -> count of the TA's candidacies whose `when_col` falls in the window."""
-    rows = db.execute(
-        select(CandidateProfile.ta_owner_id, func.count(CandidateProfile.id))
-        .where(CandidateProfile.ta_owner_id.is_not(None), *extra,
-               *_in_window(when_col, *conds, is_date=is_date))
-        .group_by(CandidateProfile.ta_owner_id)
-    ).all()
-    return {int(uid): int(n) for uid, n in rows}
-
-
 def _add(stats: dict[int, dict], uid: int | None, key: str, n: int = 1) -> None:
     if uid is None:
         return
@@ -500,104 +489,120 @@ def _add(stats: dict[int, dict], uid: int | None, key: str, n: int = 1) -> None:
     entry[key] += n
 
 
-def recruiter_productivity_report(db: Session, date_from: date | None = None,
-                                  date_to: date | None = None) -> tuple[list[dict], dict]:
-    """Rows (one per recruiter) + meta {window, working_days, columns}."""
-    today = date.today()
-    end = date_to or today
-    Log = CandidateProfileActivityLog
-    window = (date_from, end)
-    stats: dict[int, dict] = {}
-    active_days: dict[int, set[date]] = defaultdict(set)
-
-    def touch(uid, when) -> None:
-        if uid is not None and when is not None:
-            active_days[int(uid)].add(to_ist(when).date() if isinstance(when, datetime) else when)
-
-    # TA role holders — listed even at zero.
-    ta_ids = {int(r[0]) for r in db.execute(
+def ta_role_ids(db: Session) -> set[int]:
+    return {int(r[0]) for r in db.execute(
         select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(Role.name == RoleName.TA)
     ).all()}
-    for uid in ta_ids:
-        stats.setdefault(uid, {k: 0 for k in _COUNT_KEYS})
+
+
+def productivity_events(db: Session, start: date | None, end: date | None) -> list[tuple]:
+    """Every countable act in the window: (user id, figure, IST day, subject id, own act?).
+
+    THE one counting rule of Recruiter Productivity (24 Dec 2026): the report and
+    the TA targets (`services/ta_targets.py`) both add these up, so a target can
+    never be measured with a different number than the report shows. ``own act``
+    marks what the recruiter did personally (it makes a "day worked"). A resend
+    to screening is its own event — ``count_events`` counts a candidate once.
+    """
+    Log, P = CandidateProfileActivityLog, CandidateProfile
+    window = (start, end)
+    out: list[tuple] = []
+
+    def put(uid, key, when, subject=None, act=False) -> None:
+        if uid is not None:
+            day = to_ist(when).date() if isinstance(when, datetime) else when
+            out.append((int(uid), key, day, subject, act))
 
     # Sourcing — candidates added (0101 stamps created_by_id).
     for uid, when in db.execute(
         select(Candidate.created_by_id, Candidate.created_at)
         .where(Candidate.created_by_id.is_not(None), *_in_window(Candidate.created_at, *window))
     ).all():
-        _add(stats, uid, "candidates_added")
-        touch(uid, when)
+        put(uid, "candidates_added", when, act=True)
 
     # Applied — the candidacy the TA raised, dated by the apply date.
-    applied_at = func.coalesce(CandidateProfile.applied_on, CandidateProfile.created_at)
+    applied_at = func.coalesce(P.applied_on, P.created_at)
     for uid, when in db.execute(
-        select(CandidateProfile.ta_owner_id, applied_at)
-        .where(CandidateProfile.ta_owner_id.is_not(None), *_in_window(applied_at, *window))
+        select(P.ta_owner_id, applied_at).where(P.ta_owner_id.is_not(None), *_in_window(applied_at, *window))
     ).all():
-        _add(stats, uid, "applied")
-        touch(uid, when)
+        put(uid, "applied", when, act=True)
 
     # Activity-log acts by the user: opening mails, sends to screening, bookings.
-    log_rows = db.execute(
+    for uid, action, pid, comment, when in db.execute(
         select(Log.user_id, Log.action_type, Log.profile_id, Log.comment, Log.timestamp)
         .where(Log.action_type.in_((_OPENING_MAIL_ACTION, _SENT_FOR_SCREENING_ACTION,
                                     _ROUND_ADDED_ACTION, *_BOOKED_ROUND_ACTIONS)),
-               *_in_window(Log.timestamp, *window))
-    ).all()
-    sent_seen: set[tuple[int, int]] = set()
-    for uid, action, pid, comment, when in log_rows:
+               *_in_window(Log.timestamp, *window)).order_by(Log.timestamp, Log.id)
+    ).all():
         if action == _OPENING_MAIL_ACTION:
-            _add(stats, uid, "opening_emails")
+            put(uid, "opening_emails", when, act=True)
         elif action == _SENT_FOR_SCREENING_ACTION:
-            if (int(uid), int(pid)) in sent_seen:
-                continue
-            sent_seen.add((int(uid), int(pid)))
-            _add(stats, uid, "sent_for_screening")
-        elif action == _ROUND_ADDED_ACTION:
-            # "<round> recorded — <result>" is a verdict, not a booking.
-            if " — " in (comment or ""):
-                continue
-            _add(stats, uid, "interviews_scheduled")
+            put(uid, "sent_for_screening", when, int(pid), act=True)
+        elif action == _ROUND_ADDED_ACTION and " — " in (comment or ""):
+            continue            # "<round> recorded — <result>" is a verdict, not a booking.
         else:
-            _add(stats, uid, "interviews_scheduled")
-        touch(uid, when)
+            put(uid, "interviews_scheduled", when, act=True)
     for uid, when in db.execute(
         select(AiInterviewLink.scheduled_by, AiInterviewLink.created_at)
-        .where(AiInterviewLink.scheduled_by.is_not(None),
-               *_in_window(AiInterviewLink.created_at, *window))
+        .where(AiInterviewLink.scheduled_by.is_not(None), *_in_window(AiInterviewLink.created_at, *window))
     ).all():
-        _add(stats, uid, "interviews_scheduled")
-        touch(uid, when)
+        put(uid, "interviews_scheduled", when, act=True)
 
     # Outcomes on the TA's candidacies, dated by the stamp of that milestone.
-    for uid, n in _owner_counts(db, CandidateProfile.rmg_screening_at, window,
-                                extra=(CandidateProfile.rmg_screening_status == "Shortlisted",)).items():
-        _add(stats, uid, "rmg_shortlisted", n)
-    for uid, n in _owner_counts(db, CandidateProfile.sales_submission_date, window, is_date=True).items():
-        _add(stats, uid, "submitted_to_sales", n)
-    for uid, n in _owner_counts(db, CandidateProfile.customer_submission_date, window, is_date=True).items():
-        _add(stats, uid, "to_customer", n)
+    for key, col, is_date, extra in (
+        ("rmg_shortlisted", P.rmg_screening_at, False, (P.rmg_screening_status == "Shortlisted",)),
+        ("submitted_to_sales", P.sales_submission_date, True, ()),
+        ("to_customer", P.customer_submission_date, True, ()),
+    ):
+        for uid, when in db.execute(
+            select(P.ta_owner_id, col).where(P.ta_owner_id.is_not(None), col.is_not(None), *extra,
+                                             *_in_window(col, *window, is_date=is_date))
+        ).all():
+            put(uid, key, when)
 
     # Selected · joined · rejected: the STATUS_CHANGE row that made the move
     # ("<from> -> <to>: <reason>", the shape perform_transition always writes).
-    moves = db.execute(
-        select(CandidateProfile.ta_owner_id, Log.comment)
-        .join(CandidateProfile, CandidateProfile.id == Log.profile_id)
-        .where(Log.action_type == _STATUS_CHANGE_ACTION, CandidateProfile.ta_owner_id.is_not(None),
+    for uid, comment, when in db.execute(
+        select(P.ta_owner_id, Log.comment, Log.timestamp).join(P, P.id == Log.profile_id)
+        .where(Log.action_type == _STATUS_CHANGE_ACTION, P.ta_owner_id.is_not(None),
                *_in_window(Log.timestamp, *window))
-    ).all()
-    for uid, comment in moves:
+    ).all():
         m = _STATUS_CHANGE_RE.match(comment or "")
-        if not m:
-            continue
-        target = m.group(2)
-        if target == _SELECTED_STATUS:
-            _add(stats, uid, "selected")
-        elif target == _JOINED_STATUS:
-            _add(stats, uid, "joined")
-        elif target in REJECTED_BUCKET:
-            _add(stats, uid, "rejected")
+        target = m.group(2) if m else None
+        key = ("selected" if target == _SELECTED_STATUS else "joined" if target == _JOINED_STATUS
+               else "rejected" if target in REJECTED_BUCKET else None)
+        if key:
+            put(uid, key, when)
+    return out
+
+
+def count_events(events) -> dict[int, dict]:
+    """user id -> figure -> count. PURE. The same candidate sent to screening twice counts once."""
+    stats: dict[int, dict] = {}
+    sent: set[tuple] = set()
+    for uid, key, _day, subject, _act in events:
+        if subject is not None:
+            if (uid, key, subject) in sent:
+                continue
+            sent.add((uid, key, subject))
+        _add(stats, uid, key)
+    return stats
+
+
+def recruiter_productivity_report(db: Session, date_from: date | None = None,
+                                  date_to: date | None = None) -> tuple[list[dict], dict]:
+    """Rows (one per recruiter) + meta {window, working_days, columns}."""
+    end = date_to or date.today()
+    events = productivity_events(db, date_from, end)
+    stats = count_events(events)
+    active_days: dict[int, set[date]] = defaultdict(set)
+    for uid, _key, day, _subject, act in events:
+        if act and day is not None:
+            active_days[uid].add(day)
+    # TA role holders — listed even at zero.
+    ta_ids = ta_role_ids(db)
+    for uid in ta_ids:
+        stats.setdefault(uid, {k: 0 for k in _COUNT_KEYS})
 
     # Window + pace. With no explicit start the window opens on the earliest
     # day anyone was active (never "since the first resume on record").

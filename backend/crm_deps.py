@@ -269,13 +269,20 @@ def _user_access_for_username(username: str, tab: str | None = None):
         if tab and roles and not roles & {"Admin", "CEO"}:
             from services.access_templates import effective_access
             acc = effective_access(session, uid, roles)
-            tabs = acc.get("tabs", {}) if acc.get("visible_tabs") is not None else {}
+            tabs = acc.get("tabs", {})
             # The template speaks for the Interview Platform only once it names
             # at least one of its tabs (the shell's `ivTabAccess` rule): a
             # template saved before those tabs were grantable keeps the role
             # defaults it always had, instead of 403-ing every page on deploy.
-            if not acc.get("full") and any(k.startswith("iv:") for k in tabs):
-                template_mode = tabs.get(tab) or ""
+            # A tab hidden for this person alone is refused; one added for them
+            # alone opens without closing the others (24 Dec 2026).
+            if not acc.get("full"):
+                if tab in (acc.get("hidden") or ()):
+                    template_mode = ""
+                elif tabs.get(tab):
+                    template_mode = tabs[tab]
+                elif acc.get("iv_decides"):
+                    template_mode = ""
         return uid, roles, template_mode
     except Exception:
         # Never let an RBAC lookup failure take down a legacy interview endpoint.
@@ -372,6 +379,51 @@ def page_params(page: int = 1, limit: int = 20, search: str | None = None,
                       sort_by=sort_by, sort_dir=sort_dir)
 
 
+class TabHidden(HTTPException):
+    """The tab was taken away from THIS login (Users ▸ Manage ▸ Roles & tabs). A
+    403 of its own kind, so the "admit them anyway" wrappers below do not undo it."""
+
+    def __init__(self, tab: str):
+        from services.access_registry import TABS
+        from services.tab_exceptions import HIDE_ONLY_PAGES
+        self.tab = tab
+        name = TABS.get(tab) or HIDE_ONLY_PAGES.get(tab) or tab
+        super().__init__(status_code=403,
+                         detail=f"{name} is switched off for your login — ask Admin/CEO to enable it")
+
+
+#: Data the RMG Desk itself reads: hiding the PAGE of that name from a screener
+#: must not break the desk they still have.
+_DESK_DATA_TABS = frozenset({"requirements", "profiles", "candidates"})
+
+
+def tab_hidden_for(db: Session, user: CurrentUser, key: str) -> bool:
+    """Was `key` (a tab, or `tab/section`) hidden for this login? Never raises."""
+    if user.roles & {"Admin", "CEO"}:
+        return False
+    try:
+        from services.access_templates import effective_access
+        return key in (effective_access(db, user.id, set(user.roles)).get("hidden") or ())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def not_hidden(key: str, gate):
+    """`gate`, unless `key` was hidden for this login (24 Dec 2026) — for a page
+    opened by role or by membership, which has no tab grant to take away."""
+    import inspect
+
+    wants_db = "db" in inspect.signature(gate).parameters
+
+    def dep(user: CurrentUser = Depends(get_current_user),
+            db: Session = Depends(get_crm_db)) -> CurrentUser:
+        if tab_hidden_for(db, user, key):
+            raise TabHidden(key)
+        return gate(user, db) if wants_db else gate(user)
+
+    return dep
+
+
 def _template_verdict(db: Session, user: CurrentUser, tab: str,
                       required_mode: str, field: str | None = None) -> bool | None:
     """What the user's Access Template says about this action.
@@ -393,10 +445,13 @@ def _template_verdict(db: Session, user: CurrentUser, tab: str,
     acc = effective_access(db, user.id, set(user.roles))
     if acc.get("full"):
         return True
-    if acc.get("visible_tabs") is None:
-        return None  # unrestricted → role defaults decide
-
+    if tab in (acc.get("hidden") or ()):
+        raise TabHidden(tab)
     tabs = acc.get("tabs", {})
+    if acc.get("visible_tabs") is None:
+        # Unrestricted → role defaults decide, plus a tab added for this person.
+        return True if mode_satisfies(tabs.get(tab), required_mode) else None
+
     granted = tabs.get(tab)
     if granted is None:
         raise HTTPException(status_code=403,
@@ -481,6 +536,9 @@ def screener_or(gate):
             if exc.status_code != 403:
                 raise
             from services.action_permissions import screens_as_rmg
+            if isinstance(exc, TabHidden) and (exc.tab not in _DESK_DATA_TABS
+                                               or tab_hidden_for(db, user, "screening-desk")):
+                raise       # taken away from this login on purpose
             if screens_as_rmg(db, user):
                 return user
             raise
@@ -504,8 +562,7 @@ def page_granted(db: Session, user: CurrentUser, pages, mode: str = "view") -> b
         return False
     if acc.get("full"):
         return True
-    if acc.get("visible_tabs") is None:
-        return False
+    # Unrestricted logins carry only the tabs added for them alone.
     tabs = acc.get("tabs") or {}
     return any(mode_satisfies(tabs.get(p), mode) for p in names)
 
@@ -524,6 +581,11 @@ def page_or(pages, gate, mode: str = "view"):
 
     def dep(user: CurrentUser = Depends(get_current_user),
             db: Session = Depends(get_crm_db)) -> CurrentUser:
+        # One page hidden for this login is refused before its data gate (which
+        # belongs to another tab). Pages that SHARE a route (a tuple) are not:
+        # the customer page reads the same rows through its own tab.
+        if isinstance(pages, str) and tab_hidden_for(db, user, pages):
+            raise TabHidden(pages)
         try:
             return gate(user, db) if wants_db else gate(user)
         except HTTPException as exc:
@@ -593,8 +655,7 @@ def subtab_choice_for(db: Session, user: CurrentUser, tab: str, sub: str) -> str
         return "default"
     if acc.get("full"):
         return "show"
-    if acc.get("visible_tabs") is None:
-        return "default"
+    # An unrestricted login has no field map, unless a section was hidden for it.
     return subtab_choice((acc.get("fields") or {}).get(tab), sub)
 
 
@@ -755,6 +816,8 @@ def require_access(tab: str, *, mode: str = "edit", field: str | None = None):
             db: Session = Depends(get_crm_db)) -> "CurrentUser":
         from services.access_templates import effective_access
         acc = effective_access(db, user.id, set(user.roles))
+        if tab in (acc.get("hidden") or ()):
+            raise TabHidden(tab)
         # full (Admin/CEO) or unrestricted (role defaults) -> allowed
         if acc.get("full") or acc.get("visible_tabs") is None:
             return user

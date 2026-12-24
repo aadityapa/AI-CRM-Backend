@@ -224,6 +224,7 @@ def _assignments(db: Session, ids: list[int]) -> dict[int, list[dict]]:
             "release_date": pe.release_date, "billing_rate": float(pe.billing_rate or 0),
             "billing_unit": getattr(pe.billing_unit, "value", pe.billing_unit),
             "exited": bool(pe.is_exit), "active": bool(pe.is_active),
+            "exit_date": pe.exit_date,   # as recorded (RMG Productivity's "today" rule)
         })
     return out
 

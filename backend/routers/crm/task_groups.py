@@ -22,13 +22,16 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from crm_deps import CurrentUser, any_crm_role, get_crm_db
+from crm_deps import CurrentUser, any_crm_role, get_crm_db, not_hidden
 from models.task_groups import TaskComment, TaskTestCase
 from schemas.common import envelope
 from services import task_groups as svc
 from services.crm_common import save_upload_hashed
 
-router = APIRouter(prefix="/api/task-groups", tags=["CRM: Task groups"])
+router = APIRouter(prefix="/api/task-groups", tags=["CRM: Task groups"],
+                   # Membership opens a group; Admin / CEO can still switch the page
+                   # off for one login (Users ▸ Manage ▸ Roles & tabs).
+                   dependencies=[Depends(not_hidden("task-groups", any_crm_role))])
 
 
 class MemberIn(BaseModel):

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from pydantic import BaseModel, Field
 
-from crm_deps import CurrentUser, PageParams, staff_crm_role, gated_create, gated_read, gated_write, get_crm_db, page_params, role_required, screener_or
+from crm_deps import CurrentUser, PageParams, staff_crm_role, gated_create, gated_read, gated_write, get_crm_db, not_hidden, page_params, role_required, screener_or
 from models import (
     Candidate, CandidateEducation, CandidateExperience, CandidateSkill,
     Requirement, RequirementActivityLog, RequirementStatus, Resume, Skill,
@@ -111,9 +111,14 @@ CANDIDATE_MAIL_EVENTS: dict[str, str] = {
 
 
 # NOTE: literal route — MUST stay above GET /{candidate_id}.
+# The Emails page: every staff login, unless Admin switched the tab off for this
+# one person (24 Dec 2026 — its lists had no tab check, so hiding it was menu-only).
+EMAILS_READ = not_hidden("emails", staff_crm_role)
+
+
 @router.get("/email-tags")
 def email_tags(db: Session = Depends(get_crm_db),
-               user: CurrentUser = Depends(staff_crm_role)):
+               user: CurrentUser = Depends(EMAILS_READ)):
     """Distinct event tags on the candidate mailbox, with counts — the Tags
     rail of the Emails tab (27 Aug 2026 redesign)."""
     from sqlalchemy import func as sa_func
@@ -169,7 +174,7 @@ def email_conversations(pp: PageParams = Depends(page_params),
                         folder: str | None = None,
                         event: str | None = None,
                         db: Session = Depends(get_crm_db),
-                        user: CurrentUser = Depends(staff_crm_role)):
+                        user: CurrentUser = Depends(EMAILS_READ)):
     """The Emails tab (Aug 2026): every email in a candidate's story, newest
     first, grouped like a mailbox.
 
@@ -305,7 +310,7 @@ def email_threads(pp: PageParams = Depends(page_params),
                   event: str | None = None,
                   sort: str = "date",
                   db: Session = Depends(get_crm_db),
-                  user: CurrentUser = Depends(staff_crm_role)):
+                  user: CurrentUser = Depends(EMAILS_READ)):
     """ONE ROW PER CONVERSATION (3 Sep 2026, user report: "all candidate
     emails mixed with each other").
 

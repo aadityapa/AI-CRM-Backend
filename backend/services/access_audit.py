@@ -92,10 +92,12 @@ def snapshot(db: Session, user_id: int) -> dict:
     try:
         with db.begin_nested():
             from services.custom_roles import custom_roles_by_user
-            from services.users_admin import _roles_map, _tab_access_map
+            from services.users_admin import _roles_map, _tab_access_map, tab_exceptions_map
             out["roles"] = _roles_map(db, [user_id]).get(user_id, [])
             out["custom_roles"] = sorted(custom_roles_by_user(db, [user_id]).get(user_id, []))
             out["tab_access"] = _tab_access_map(db, [user_id]).get(user_id)
+            ex = tab_exceptions_map(db, [user_id]).get(user_id)
+            out["tab_exceptions"] = ex if ex and not ex["legacy"] else None
             row = db.execute(sa.text("SELECT COALESCE(is_active, TRUE) AS a FROM registration_data WHERE id = :i"),
                              {"i": user_id}).mappings().first()
             out["is_active"] = bool(row["a"]) if row else None
@@ -136,6 +138,11 @@ def describe(before: dict | None, after: dict | None) -> str:
             if removed:
                 bits.append("−" + ", −".join(removed))
             parts.append("Tab exceptions: " + (" ".join(bits) or "changed"))
+    if (before.get("tab_exceptions") or None) != (after.get("tab_exceptions") or None):
+        from services.tab_exceptions import words
+        # Replaces the old list's line: the first save turns the list into this.
+        parts = [p for p in parts if not p.startswith("Tab exceptions")]
+        parts.append(f"Tab exceptions: {words(before.get('tab_exceptions'))} → {words(after.get('tab_exceptions'))}")
     if before.get("is_active") != after.get("is_active") and after.get("is_active") is not None:
         parts.append("Active" if after.get("is_active") else "Deactivated")
     return " · ".join(parts)
