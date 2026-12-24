@@ -25,6 +25,12 @@ rule 4 Dec 2026).
   action — so progress made under the earlier per-module rule (3 Dec) re-locks: a
   module whose files were never finished opens again at its first file and the modules
   after it lock (the user's report, 4 Dec 2026). Nothing is deleted.
+* ORDER (21 Dec 2026, user ask): the modules are learned in the order of
+  `training_progress.position`, set per trainee. `assign` keeps the order the modules
+  were picked in (the Give training dialog sends them in the order Admin / RMG set);
+  `reorder` changes a training already given — modules the trainee has started (or
+  finished) stay where they are, only the ones not started move. The course's own
+  default order is `training_library.set_course_order`.
 * Every submitted test tells the person who gave the training and the employee's
   Report Manager (event `training.module_done`); the employee is told when training is
   given (`training.assigned`). Notices never fail the action.
@@ -165,10 +171,92 @@ def progress_label(p: dict) -> str:
     return "Done"
 
 
+# ------------------------------------------------------------------ order (21 Dec 2026)
+def order_modules(mods: list, module_ids: list[int] | None) -> list:
+    """PURE. The modules in the order they were picked (`module_ids`), each once; no
+    list = the course order. Ids not in `mods` are dropped (the caller checks them)."""
+    if not module_ids:
+        return list(mods)
+    by_id = {m.id: m for m in mods}
+    out, seen = [], set()
+    for i in module_ids:
+        i = int(i)
+        if i in by_id and i not in seen:
+            out.append(by_id[i])
+            seen.add(i)
+    return out
+
+
+def plan_reorder(rows: list[dict], wanted: list[int]) -> tuple[list[int], list[int]]:
+    """PURE. `rows` = the training's modules in today's order, each {"id", "started"};
+    `wanted` = every id once, in the new order. Started (or finished) modules keep their
+    places at the front, in today's order; the others follow in the wanted order.
+    Returns (new order of ids, ids of started modules the caller tried to move)."""
+    ids = [int(r["id"]) for r in rows]
+    wanted = [int(i) for i in wanted]
+    if len(set(wanted)) != len(wanted) or set(wanted) != set(ids):
+        raise ValueError("List every module of this training once, in the new order.")
+    started = [int(r["id"]) for r in rows if r.get("started")]
+    rest = [i for i in wanted if i not in set(started)]
+    order = started + rest
+    moved = [i for k, i in enumerate(started) if wanted.index(i) != k]
+    return order, moved
+
+
+def started(p: TrainingProgress, files_of: dict) -> bool:
+    """Has the trainee begun this module (opened it, taken a test, or finished it)?"""
+    if p.status == "done" or p.opened_at or (p.attempts or 0) > 0:
+        return True
+    return any(r.opened_at or (r.attempts or 0) > 0 or r.status == "done" for r in (files_of or {}).values())
+
+
+def reorder(db: Session, a: TrainingAssignment, progress_ids: list[int], *, user=None) -> dict:
+    if a.status == "Cancelled":
+        raise HTTPException(status_code=409, detail="This training was cancelled.")
+    rows = _progress_rows(db, a.id)
+    frows = _file_rows(db, [p.id for p in rows])
+    try:
+        order, moved = plan_reorder([{"id": p.id, "started": started(p, frows.get(p.id))} for p in rows],
+                                    progress_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    by_id = {p.id: p for p in rows}
+    changed = [p.id for p in rows] != order
+    for pos, pid in enumerate(order, start=1):
+        by_id[pid].position = pos
+    db.flush()
+    reconcile(db, a, rows=[by_id[i] for i in order], frows=frows)
+    db.commit()
+    mods = {m.id: m for m in db.execute(select(TrainingModule).where(
+        TrainingModule.id.in_({p.module_id for p in rows}))).scalars()}
+    names = [mods[by_id[i].module_id].title for i in moved if by_id[i].module_id in mods]
+    if changed:
+        emp = db.get(Employee, a.employee_id)
+        if emp:
+            _tell_reordered(db, emp, a, user)
+    return {"changed": changed, "kept_in_place": names,
+            "order": [mods[by_id[i].module_id].title for i in order if by_id[i].module_id in mods]}
+
+
+def _tell_reordered(db: Session, emp: Employee, a: TrainingAssignment, user) -> None:
+    try:
+        with db.begin_nested():
+            from services.notify import notify_employee
+            who = getattr(user, "full_name", None) or getattr(user, "username", None) or a.assigned_by_name or "RMG"
+            notify_employee(db, emp, f"New module order: {a.title}",
+                            f"{who} changed the order of the modules in {a.title}. Open My Workspace ▸ Training "
+                            "to see what comes next.",
+                            "/admin/?view=crm&p=my-workspace&tab=training", event=ASSIGNED_EVENT,
+                            dedupe_key=f"training_order:{a.id}:{int(_now().timestamp()) // 60}")
+        db.commit()
+    except Exception:  # noqa: BLE001
+        log.info("training: order notice failed", exc_info=True)
+
+
 # ------------------------------------------------------------------ assign
 def assign(db: Session, user, emp: Employee, course: TrainingCourse, *, module_ids: list[int] | None = None,
            due_date: date | None = None, module_due: dict | None = None, note: str | None = None,
-           require_pass: bool = False, assigned_as: str = "rmg") -> TrainingAssignment:
+           require_pass: bool = False, assigned_as: str = "rmg", in_order: bool = True) -> TrainingAssignment:
     if not course.active:
         raise HTTPException(status_code=400, detail="That course is switched off.")
     mods = list(db.execute(select(TrainingModule)
@@ -179,7 +267,7 @@ def assign(db: Session, user, emp: Employee, course: TrainingCourse, *, module_i
         unknown = wanted - {m.id for m in mods}
         if unknown:
             raise HTTPException(status_code=400, detail="Some modules are not in this course.")
-        mods = [m for m in mods if m.id in wanted]
+        mods = order_modules(mods, module_ids)          # the order they were picked in
     if not mods:
         raise HTTPException(status_code=400, detail="This course has no modules yet.")
     if due_date and due_date < date.today():
@@ -190,7 +278,7 @@ def assign(db: Session, user, emp: Employee, course: TrainingCourse, *, module_i
         TrainingAssignment.status == "Active")).scalar()
     if a is None:
         a = TrainingAssignment(employee_id=emp.id, course_id=course.id, title=course.title, due_date=due_date,
-                               note=note, require_pass=bool(require_pass),
+                               note=note, require_pass=bool(require_pass), in_order=bool(in_order),
                                assigned_by=getattr(user, "id", None),
                                assigned_by_name=getattr(user, "full_name", None) or getattr(user, "username", None),
                                assigned_as=assigned_as)
@@ -203,6 +291,7 @@ def assign(db: Session, user, emp: Employee, course: TrainingCourse, *, module_i
         if note:
             a.note = note
         a.require_pass = bool(require_pass)
+        a.in_order = bool(in_order)
         existing = list(db.execute(select(TrainingProgress).where(TrainingProgress.assignment_id == a.id)).scalars())
         have = {p.module_id for p in existing}
         last_pos = max((p.position for p in existing), default=0)
@@ -257,6 +346,7 @@ def reconcile(db: Session, a: TrainingAssignment, *, rows: list[TrainingProgress
     if frows is None:
         frows = _file_rows(db, [p.id for p in rows])
     rp = bool(a.require_pass)
+    in_order = getattr(a, "in_order", True) is not False   # 0183: FALSE = every module open at once
     unlocked = True
     counted = finished = 0
     for p in rows:
@@ -303,7 +393,8 @@ def reconcile(db: Session, a: TrainingAssignment, *, rows: list[TrainingProgress
         else:
             p.status = "open"
             p.done_at = None
-            unlocked = False
+            if in_order:
+                unlocked = False
     db.flush()
     if counted and finished == counted:
         if a.status == "Active":
@@ -317,13 +408,16 @@ def cancel(db: Session, a: TrainingAssignment) -> None:
     db.commit()
 
 
-def update(db: Session, a: TrainingAssignment, *, due_date=None, note=None, require_pass=None) -> None:
+def update(db: Session, a: TrainingAssignment, *, due_date=None, note=None, require_pass=None,
+           in_order=None) -> None:
     if due_date is not None:
         a.due_date = due_date or None
     if note is not None:
         a.note = note.strip()[:MAX_NOTE] or None
     if require_pass is not None:
         a.require_pass = bool(require_pass)
+    if in_order is not None:
+        a.in_order = bool(in_order)
     reconcile(db, a)
     db.commit()
 
@@ -446,6 +540,7 @@ def module_row(p: TrainingProgress, m: TrainingModule, tests_of: dict, files_of:
         "file_count": len(files), "files_total": len(files),
         "files_done": sum(1 for f in files if f["status"] == "done"),
         "module_active": bool(m.active), "files": files,
+        "course_position": m.position, "started": started(p, files_of),
     }
     row["final_ready"] = row["files_done"] == row["files_total"]
     row["final_required"] = required
@@ -466,14 +561,17 @@ def assignment_out(a: TrainingAssignment, progress: list[TrainingProgress], mods
         rows.append(module_row(p, m, asmts.get(m.id) or {}, frows.get(p.id) or {},
                                for_employee=for_employee, today=today))
     done = sum(1 for r in rows if r["status"] == "done")
+    course_order = sorted(rows, key=lambda r: (r["course_position"] or 0, r["module_id"]))
+    custom = [r["module_id"] for r in rows] != [r["module_id"] for r in course_order]
     scored = [f["last_score"] for r in rows for f in r["files"] if f["last_score"] is not None]
     scored += [r["last_score"] for r in rows if r["last_score"] is not None and r["final_test"]]
     return {
         "id": a.id, "course_id": a.course_id, "title": a.title, "status": a.status,
         "due_date": _iso(a.due_date), "overdue": bool(a.due_date and a.due_date < today and a.status == "Active"),
-        "note": a.note, "require_pass": bool(a.require_pass), "assigned_by_name": a.assigned_by_name,
+        "note": a.note, "require_pass": bool(a.require_pass),
+        "in_order": getattr(a, "in_order", True) is not False, "assigned_by_name": a.assigned_by_name,
         "assigned_as": a.assigned_as, "created_at": _iso(a.created_at), "completed_at": _iso(a.completed_at),
-        "modules": rows, "done": done, "total": len(rows),
+        "modules": rows, "done": done, "total": len(rows), "custom_order": custom,
         "files_done": sum(r["files_done"] for r in rows), "files_total": sum(r["files_total"] for r in rows),
         "percent": _percent(rows),
         "average_score": round(sum(scored) / len(scored), 1) if scored else None,
@@ -526,6 +624,7 @@ def catalogue(db: Session) -> list[dict]:
     out = []
     for c in library(db):
         out.append({"id": c["id"], "title": c["title"], "description": c["description"], "source": c["source"],
+                    "custom_order": bool(c.get("custom_order")), "order_set_by_name": c.get("order_set_by_name"),
                     "modules": [{"id": m["id"], "position": m["position"], "title": m["title"],
                                  "has_test": m["tests_approved"] > 0, "tests": m["tests_approved"],
                                  "file_count": m["file_count"]} for m in c["modules"]]})

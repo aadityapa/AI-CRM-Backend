@@ -333,6 +333,42 @@ class Buyer(BaseModel):
     state_name: str = ""
     shipping: str = ""
     shipping_address: str = ""
+    #: 24 Dec 2026 — a foreign buyer of a zero-rated invoice (VinFast): its own tax ID
+    #: (Vietnam "Tax Code") and country; GSTIN / State are then left out.
+    tax_code: str = ""
+    country: str = ""
+
+
+#: An Indian GSTIN: 2-digit state code + PAN (5 letters, 4 digits, letter) + entity
+#: + "Z" + check character. Anything else typed in a branch's GSTIN box is a foreign tax ID.
+INDIAN_GSTIN_RE = re.compile(r"^[0-3][0-9][A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$")
+_INDIA_NAMES = {"india", "in", "ind", "bharat"}
+
+
+def is_indian_gstin(value) -> bool:
+    return bool(INDIAN_GSTIN_RE.match(str(value or "").strip().upper()))
+
+
+def foreign_buyer(*, zero_rated: bool, gstin, country) -> tuple[bool, str]:
+    """PURE (24 Dec 2026) — ``(foreign, tax_code)`` for a buyer.
+
+    Only a zero-rated (export under LUT) invoice can have a foreign buyer. A buyer
+    with an Indian GSTIN is an SEZ unit — it keeps its GSTIN and State. Otherwise
+    (no Indian GSTIN, country not India) it is foreign: whatever sits in the GSTIN
+    box is its own tax ID and prints as "Tax Code"."""
+    if not zero_rated:
+        return False, ""
+    g = str(gstin or "").strip()
+    if is_indian_gstin(g):
+        return False, ""
+    if str(country or "").strip().lower() in _INDIA_NAMES:
+        return False, ""
+    return True, g
+
+
+def foreign_country(country) -> str:
+    c = str(country or "").strip()
+    return "" if c.lower() in _INDIA_NAMES else c
 
 
 class Invoice(BaseModel):
@@ -418,6 +454,8 @@ def service_columns(inv: "Invoice") -> list[tuple[str, str]]:
     code = (getattr(inv, "currency", None) or "INR").upper()
     if code != "INR":
         labels = {k: str(v).replace("INR", code).replace("Rs.", code).replace("₹", code) for k, v in labels.items()}
+    if getattr(inv, "zero_rated", False):
+        fmt = {**fmt, "sac": True}   # 24 Dec 2026: the SAC code is required on an export invoice
     return [(key, labels[key]) for key in SERVICE_COLUMN_ORDER
             if key in labels and fmt.get(key, True)]
 
@@ -1318,6 +1356,14 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
     sname = (billing_branch.state if billing_branch else "") or _STATE_BY_CODE.get(scode, "")
     if scode in _STATE_BY_CODE:
         sname = sname or _STATE_BY_CODE[scode]
+    # 24 Dec 2026: a foreign buyer (VinFast) prints its Tax Code and country, no GSTIN /
+    # State — its tax ID's first digits are not an Indian state code.
+    _country = ((getattr(billing_branch, "country", None) if billing_branch else None)
+                or (getattr(customer, "country", None) if customer is not None else None) or "")
+    _foreign, tax_code = foreign_buyer(zero_rated=bool(getattr(invoice, "zero_rated", False)),
+                                       gstin=gstn, country=_country)
+    if _foreign:
+        gstn, scode, sname = "", "", ""
 
     buyer_name = ""
     if billing_branch is not None:
@@ -1391,6 +1437,8 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
                     "ack_date": format_date_en_in(ack) if ack else ""}
     except Exception:
         share_url = None
+    if getattr(invoice, "zero_rated", False) and einv is None:
+        share_url = None   # 24 Dec 2026: no QR on an export (VinFast) invoice
 
     seller = seller_from_settings()
     from services.invoice_format import normalize_invoice_format
@@ -1424,6 +1472,8 @@ def map_crm_invoice_to_tax_invoice(db, invoice, *, share_base_url: str = "", ein
             state_name=sname,
             shipping=ship_name,
             shipping_address=_addr(delivery_branch, delivery=True),
+            tax_code=tax_code if _foreign else "",
+            country=foreign_country(_country) if _foreign else "",
         ),
         items=items,
     )
@@ -1450,12 +1500,22 @@ def export_rows(inv) -> list[tuple[str, str]]:
     CGST / SGST / IGST (0%) and "Total GST USD 0.00" twice for a customer GST
     does not apply to. Mirror of F-V2 ``GSTSummary.exportRows``."""
     code = str(getattr(inv, "currency", None) or "INR").upper()
-    rows = [("Tax treatment", "Zero-rated — no GST charged"),
-            ("Place of supply", "Outside India")]
+    buyer = getattr(inv, "buyer", None)
+    country = (getattr(buyer, "country", "") or "").strip() if buyer is not None else ""
+    # 24 Dec 2026: the LUT ARN is printed once, in the header — not again here.
+    return [("Tax treatment", "Zero-rated — no GST charged"),
+            ("Place of supply", f"Outside India ({country})" if country else "Outside India"),
+            ("Billing currency", _CURRENCY_NAMES.get(code, code))]
+
+
+def header_meta_rows(inv, seller: dict) -> list[tuple[str, str]]:
+    """PURE — the invoice-number block of every copy; an export invoice adds its LUT ARN."""
+    rows = [("Invoice No.", inv.invoice_no), ("Invoice Date", inv.invoice_date),
+            ("P.O. No.", inv.po_no or "—"), ("P.O. Date", inv.po_date or "—"),
+            ("GSTIN No.", seller.get("gstin") or "—"), ("PAN No.", seller.get("pan") or "—")]
     number = (getattr(inv, "lut_number", "") or "").strip()
-    if number:
-        rows.append(("LUT No.", number))
-    rows.append(("Billing currency", _CURRENCY_NAMES.get(code, code)))
+    if getattr(inv, "zero_rated", False) and number:
+        rows.append(("LUT ARN", number))
     return rows
 
 
@@ -1463,8 +1523,9 @@ def _lut_line_for(invoice) -> str:
     if not getattr(invoice, "zero_rated", False):
         return ""
     try:
-        from services.currency import lut_line
-        return lut_line()
+        # 24 Dec 2026: the LUT ARN prints once, in the header — the line is the note alone.
+        from services.currency import lut_details
+        return lut_details()["note"]
     except Exception:  # noqa: BLE001
         return ""
 
@@ -1496,6 +1557,11 @@ def buyer_tax_lines(buyer) -> list[str]:
     """PURE — the PAN / GSTIN and State lines a buyer prints (5 Dec 2026). A customer
     outside India has none, so a blank line is left out instead of "GSTIN: —"."""
     out = []
+    if not _blank(getattr(buyer, "tax_code", None)) or not _blank(getattr(buyer, "country", None)):
+        # 24 Dec 2026 — a foreign buyer: its Tax Code and country, nothing Indian.
+        bits = [f"Tax Code: {buyer.tax_code}" if not _blank(getattr(buyer, "tax_code", None)) else "",
+                f"Country: {buyer.country}" if not _blank(getattr(buyer, "country", None)) else ""]
+        return ["   ".join(b for b in bits if b)]
     ids = [f"PAN: {buyer.pan}" if not _blank(getattr(buyer, "pan", None)) else "",
            f"GSTIN: {buyer.gstn}" if not _blank(getattr(buyer, "gstn", None)) else ""]
     ids = "   ".join(x for x in ids if x)
@@ -1522,7 +1588,6 @@ def _totals_html(inv, t, _gl, round_off_row: str) -> str:
     <div class="gst-box">
       <div style="font-weight:700;color:#173b7a;margin-bottom:3px">EXPORT OF SERVICES</div>
       <table>{rows}</table>
-      {note}
     </div>
     <div class="gst-box">
       <table>
@@ -1536,7 +1601,8 @@ def _totals_html(inv, t, _gl, round_off_row: str) -> str:
 
   <div class="words">
     <div><strong>Amount Chargeable (in Words):</strong> {_esc(t.amount_in_words)}</div>
-  </div>"""
+  </div>
+  {note}"""
     return f"""<div class="gst-row">
     <div class="gst-box">
       <table>
@@ -1613,6 +1679,9 @@ def _render_invoice_html(inv: Invoice, totals: Totals | None = None) -> str:
     _PCT = {"col-sno": 6, "col-sac": 9, "col-hrs": 12, "col-q": 9, "col-rate": 15, "col-amt": 14}
     desc_pct = max(20, 100 - sum(_PCT[_TH_CLASS[key]] for key, _ in columns if key != "desc"))
     title_class = "tax-title proforma" if inv.is_proforma else "tax-title"
+    meta_rows_html = "\n          ".join(
+        f'<tr><td class="k">{_esc(k)}</td><td class="sep">:</td><td>{_esc(v)}</td></tr>'
+        for k, v in header_meta_rows(inv, seller))
 
     seller_addr = ", ".join(x for x in (seller.get("address_line1"), seller.get("address_line2")) if x)
     seller_addr_html = _esc(seller_addr)
@@ -1820,12 +1889,7 @@ table.services th {{ font-size: {"7pt" if ncols > 6 else "8pt"}; line-height: 1.
       <div class="{title_class}">{inv.title}</div>
       <div class="meta-body">
         <table class="meta-table">
-          <tr><td class="k">Invoice No.</td><td class="sep">:</td><td>{_esc(inv.invoice_no)}</td></tr>
-          <tr><td class="k">Invoice Date</td><td class="sep">:</td><td>{_esc(inv.invoice_date)}</td></tr>
-          <tr><td class="k">P.O. No.</td><td class="sep">:</td><td>{_esc(inv.po_no or "—")}</td></tr>
-          <tr><td class="k">P.O. Date</td><td class="sep">:</td><td>{_esc(inv.po_date or "—")}</td></tr>
-          <tr><td class="k">GSTIN No.</td><td class="sep">:</td><td>{_esc(seller.get("gstin") or "—")}</td></tr>
-          <tr><td class="k">PAN No.</td><td class="sep">:</td><td>{_esc(seller.get("pan") or "—")}</td></tr>
+          {meta_rows_html}
         </table>
       </div>
     </div>
@@ -2022,7 +2086,9 @@ def _pdf_via_reportlab_inner(inv: Invoice, totals: Totals) -> bytes:
             f"P.O. No.: {_esc(inv.po_no or '—')}<br/>"
             f"P.O. Date: {_esc(inv.po_date or '—')}<br/>"
             f"Supplier PAN No. {_esc(seller.get('pan'))}<br/>"
-            f"GSTIN No. {_esc(seller.get('gstin'))}",
+            f"GSTIN No. {_esc(seller.get('gstin'))}"
+            + (f"<br/>LUT ARN: {_esc(inv.lut_number)}"
+               if getattr(inv, "zero_rated", False) and (inv.lut_number or "").strip() else ""),
             styles["InvBody"],
         ),
     ]

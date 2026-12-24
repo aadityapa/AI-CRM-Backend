@@ -46,6 +46,9 @@ class PurchaseOrderCreate(BaseModel):
     delivery_address: AddressSnapshotIn | None = None
     #: 0173 — "INR" | "USD".
     currency: str | None = Field(default=None, max_length=8)
+    #: 24 Dec 2026: GST 0 % on an Indian customer's PO is refused unless this says it is a
+    #: supply to an SEZ unit under LUT (services.zero_rated). Not stored; logged on the PO.
+    sez_supply: bool = False
     #: 0173 — the PO divided between employees (empty / null = not divided).
     employee_shares: list[EmployeeShareIn] | None = None
 
@@ -71,6 +74,9 @@ class PurchaseOrderUpdate(BaseModel):
     billing_address: AddressSnapshotIn | None = None
     delivery_address: AddressSnapshotIn | None = None
     currency: str | None = Field(default=None, max_length=8)
+    #: 24 Dec 2026: GST 0 % on an Indian customer's PO is refused unless this says it is a
+    #: supply to an SEZ unit under LUT (services.zero_rated). Not stored; logged on the PO.
+    sez_supply: bool = False
     #: A list REPLACES the shares; [] = not divided; omitted = unchanged.
     employee_shares: list[EmployeeShareIn] | None = None
 
@@ -123,6 +129,9 @@ class ProjectCreatePOIn(BaseModel):
     total_value: Decimal = Field(gt=0)
     tax_slab: Decimal | None = Field(default=None, ge=0, le=100)
     inter_state: bool = False
+    #: 24 Dec 2026: GST 0 % on an Indian customer's PO is refused unless this says it is a
+    #: supply to an SEZ unit under LUT (services.zero_rated). Not stored; logged on the PO.
+    sez_supply: bool = False
     po_type: POType = POType.REGULAR
     received_date: date | None = None
     start_date: date | None = None

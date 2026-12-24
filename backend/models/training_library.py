@@ -40,6 +40,10 @@ class TrainingCourse(Base):
     #: False once the folder disappeared from OneDrive (nothing is deleted)
     active = sa.Column(sa.Boolean, nullable=False, server_default=sa.true())
     last_synced_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
+    #: True = Admin / RMG set the module order by hand (0181): a sync keeps it
+    custom_order = sa.Column(sa.Boolean, nullable=False, server_default=sa.false())
+    order_set_by_name = sa.Column(sa.String(160), nullable=True)
+    order_set_at = sa.Column(sa.DateTime(timezone=True), nullable=True)
     created_by_name = sa.Column(sa.String(160), nullable=True)
     created_at = sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
     updated_at = sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
@@ -105,6 +109,9 @@ class TrainingAssignment(Base):
     note = sa.Column(sa.Text, nullable=True)
     #: False (today's rule): any attempt opens the next module. True: only a pass does.
     require_pass = sa.Column(sa.Boolean, nullable=False, server_default=sa.false())
+    #: 0183 (24 Dec 2026): TRUE = a module opens only when the one before is finished;
+    #: FALSE = every module is open at once (files inside still go one by one).
+    in_order = sa.Column(sa.Boolean, nullable=False, server_default=sa.true())
     #: Active · Completed · Cancelled
     status = sa.Column(sa.String(16), nullable=False, server_default="Active", index=True)
     assigned_by = sa.Column(sa.Integer, nullable=True)

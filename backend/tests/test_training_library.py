@@ -365,3 +365,20 @@ def test_video_audio_is_cut_into_small_mono_pieces():
     assert cmd[0] == "ffmpeg" and "-vn" in cmd and cmd[cmd.index("-ac") + 1] == "1"
     assert cmd[cmd.index("-segment_time") + 1] == str(media.SEGMENT_S) and cmd[-1] == "part%03d.mp3"
     assert media.is_media({"kind": "video"}) and not media.is_media({"kind": "pdf"})
+
+
+def test_modules_can_open_all_at_once(db):  # noqa: F811
+    """0183 (24 Dec 2026): the person who gives the training decides whether the modules open in order."""
+    c, can, tp = _can_course(db)
+    emp = Employee(first_name="Devesh", last_name="K", email="dk@karnex.in", is_active=True)
+    db.add(emp); db.commit()
+    a = learning.assign(db, RMG, emp, c, in_order=False)
+    row = learning.for_employee(db, emp.id, employee_view=True)[0]
+    assert row["in_order"] is False
+    assert [m["status"] for m in row["modules"]] == ["open", "open"]           # CAN-TP open before CAN is done
+    assert [f["status"] for f in row["modules"][0]["files"]] == ["open", "locked", "locked"]   # files still in order
+    assert "url" in row["modules"][1]["files"][0]
+    learning.update(db, a, in_order=True)                                       # turned back on: CAN-TP waits again
+    assert [m["status"] for m in learning.for_employee(db, emp.id, employee_view=True)[0]["modules"]] == ["open", "locked"]
+    learning.update(db, a, in_order=False)
+    assert learning.for_employee(db, emp.id, employee_view=True)[0]["modules"][1]["status"] == "open"

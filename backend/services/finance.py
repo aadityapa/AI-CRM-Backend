@@ -1072,8 +1072,12 @@ def _party_from_branch(
     *,
     use_delivery: bool = False,
     state_code_override: str | None = None,
+    zero_rated: bool = False,
 ) -> dict:
-    """Buyer / shipping party block for the Tax Invoice."""
+    """Buyer / shipping party block for the Tax Invoice.
+
+    24 Dec 2026: on a zero-rated invoice a foreign buyer (VinFast) carries
+    ``tax_code`` / ``foreign`` and no GSTIN / State (`tax_invoice.foreign_buyer`)."""
     name = None
     if branch is not None:
         name = branch.branch_legal_name or branch.branch_name
@@ -1086,7 +1090,7 @@ def _party_from_branch(
     )
     if not buyer_state:
         buyer_state = _gstin_state_code(gstin) or ""
-    return {
+    out = {
         "name": name,
         "legal_name": (branch.branch_legal_name if branch else None)
         or (customer.legal_entity_name if customer else None),
@@ -1107,6 +1111,12 @@ def _party_from_branch(
         "gstin": gstin,
         "pan": branch.pan if branch else None,
     }
+    _country = (branch.country if branch else None) or (customer.country if customer else None)
+    foreign, tax_code = ti.foreign_buyer(zero_rated=zero_rated, gstin=gstin, country=_country)
+    if foreign:
+        out.update({"gstin": None, "state": None, "state_code": None, "foreign": True,
+                    "tax_code": tax_code or None, "country": ti.foreign_country(_country) or None})
+    return out
 
 
 def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None = None,
@@ -1286,11 +1296,14 @@ def serialize_invoice(invoice: Invoice, detail: bool = False, db: Session | None
         else:
             data["party_snapshot"] = {"frozen": False}
         override = invoice.buyer_state_code
+        _zr = bool(getattr(invoice, "zero_rated", False))
         data["buyer"] = _party_from_branch(
             billing_branch, party_customer, use_delivery=False, state_code_override=override,
+            zero_rated=_zr,
         )
         data["shipping"] = _party_from_branch(
             delivery_branch, party_customer, use_delivery=True, state_code_override=override,
+            zero_rated=_zr,
         )
         data["sac_code"] = sac_code
         # Standardize descriptions to Tax Invoice format for View + preview parity.

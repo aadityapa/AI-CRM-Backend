@@ -81,6 +81,7 @@ DEFAULTS = {
     "scheduler.company_leave_credit": "true",
     #: Friday nudge to mentors who have not written this week's check-in.
     "scheduler.mentor_checkin_reminders": "true",
+    "scheduler.task_groups_blocked": "true",
 }
 
 LAST_RUN_PREFIX = "scheduler.last_run."
@@ -642,6 +643,12 @@ def run_mentor_checkin_reminders_job(db, today: date | None = None) -> dict:
     return run_checkin_reminders(db, today)
 
 
+def run_task_groups_blocked_job(db, today: date | None = None) -> dict:
+    """Daily: tasks blocked 2+ days → the group's Owners / Managers (services/task_groups)."""
+    from services.task_groups import run_blocked_alerts
+    return run_blocked_alerts(db, today)
+
+
 def run_release_reminders_job(db, today: date | None = None) -> dict:
     """Planned releases 30 / 15 / 5 / 2 / 1 days away → remind Sales Manager /
     Sales Head / RMG (services/pe_release, 4 Nov 2026)."""
@@ -754,6 +761,7 @@ JOBS = {
     "training_onedrive_sync": ("scheduler.training_onedrive_sync", run_training_onedrive_sync_job),
     "company_leave_credit": ("scheduler.company_leave_credit", run_company_leave_credit_job),
     "mentor_checkin_reminders": ("scheduler.mentor_checkin_reminders", run_mentor_checkin_reminders_job),
+    "task_groups_blocked": ("scheduler.task_groups_blocked", run_task_groups_blocked_job),
 }
 
 #: Jobs that run on every scheduler pass (≈15 min) rather than once a day after

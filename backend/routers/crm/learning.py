@@ -20,6 +20,7 @@ caller (`employee_team.member` — 404 otherwise).
     POST /api/my-workspace/learning/team/{employee_id}       give them a course / modules
     GET  /api/my-workspace/learning/team/{employee_id}/results  their tests, question by question
     DELETE /api/my-workspace/learning/team/assignments/{id}  cancel what I gave
+    PUT    /api/my-workspace/learning/team/assignments/{id}/order  {ids} reorder what I gave
 """
 from __future__ import annotations
 
@@ -53,6 +54,12 @@ class TeamAssignIn(BaseModel):
     due_date: date | None = None
     note: str | None = Field(default=None, max_length=2000)
     require_pass: bool = False
+    in_order: bool = True
+
+
+class TeamUpdateIn(BaseModel):
+    """0183: open the modules in order (TRUE) or all at once (FALSE)."""
+    in_order: bool
 
 
 def _manager(db: Session, user):
@@ -188,8 +195,46 @@ def give_training(employee_id: int, body: TeamAssignIn, db: Session = Depends(ge
     emp = team.member(db, me, employee_id)
     a = learning.assign(db, user, emp, lib.course_or_404(db, body.course_id), module_ids=body.module_ids,
                         due_date=body.due_date, note=body.note, require_pass=body.require_pass,
-                        assigned_as="manager")
+                        assigned_as="manager", in_order=body.in_order)
     return envelope(data={"id": a.id}, message=f"{a.title} given to {learning._name(emp)}")
+
+
+class TeamOrderIn(BaseModel):
+    ids: list[int]
+
+
+@router.put("/team/assignments/{assignment_id}/order")
+def reorder(assignment_id: int, body: TeamOrderIn, db: Session = Depends(get_crm_db),
+            user: CurrentUser = Depends(WRITE)):
+    """A manager changes the module order of training they gave their own person (21 Dec 2026)."""
+    me = _manager(db, user)
+    a = db.get(TrainingAssignment, assignment_id)
+    if not a:
+        raise HTTPException(status_code=404, detail="Training not found")
+    team.member(db, me, a.employee_id)
+    if a.assigned_by != user.id:
+        raise HTTPException(status_code=403, detail="Only the person who gave this training (or RMG) can change its order.")
+    out = learning.reorder(db, a, body.ids[:200], user=user)
+    msg = "The order is the same as before." if not out["changed"] else "New order saved — they are told."
+    if out["changed"] and out["kept_in_place"]:
+        msg += f" Already started, so kept in place: {', '.join(out['kept_in_place'])}."
+    return envelope(data=out, message=msg)
+
+
+@router.put("/team/assignments/{assignment_id}")
+def change(assignment_id: int, body: TeamUpdateIn, db: Session = Depends(get_crm_db),
+           user: CurrentUser = Depends(WRITE)):
+    """A manager decides whether the modules of training they gave open in order (24 Dec 2026)."""
+    me = _manager(db, user)
+    a = db.get(TrainingAssignment, assignment_id)
+    if not a:
+        raise HTTPException(status_code=404, detail="Training not found")
+    team.member(db, me, a.employee_id)
+    if a.assigned_by != user.id:
+        raise HTTPException(status_code=403, detail="Only the person who gave this training (or RMG) can change it.")
+    learning.update(db, a, in_order=body.in_order)
+    return envelope(data={"id": a.id}, message=("Modules now open one after another." if body.in_order
+                                                 else "Every module is open now — they can take them in any order."))
 
 
 @router.delete("/team/assignments/{assignment_id}")

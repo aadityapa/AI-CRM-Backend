@@ -18,13 +18,70 @@ def smtp_enabled() -> bool:
     return (os.getenv("SMTP_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"})
 
 
+# ---------------------------------------------------------------- routes
+# 22 Dec 2026: a BACKUP mail server. ZeptoMail blocked the account for bounces and
+# every mail failed; now the app tries the main server (SMTP_*) and, when that
+# refuses or cannot be reached, the backup (SMTP_BACKUP_*, e.g. Amazon SES).
+#   SMTP_BACKUP_HOST / _PORT / _USER / _PASSWORD / _USE_TLS / _FROM (FROM defaults to SMTP_FROM)
+#   SMTP_PREFER=backup   → try the backup first (while the main one is blocked)
+# After the main server fails for the provider's own reasons (blocked, login
+# refused, unreachable) it is skipped for PRIMARY_COOLDOWN_S so every mail does not
+# wait on a server that will refuse it. A refusal of ONE address (no such
+# mailbox) is never retried on the backup: sending it again would only bounce.
+PRIMARY_COOLDOWN_S = 600
+_cooldown_until: dict[str, float] = {}
+
+
+def _truthy(v: str | None, default: str = "true") -> bool:
+    return (v if v is not None else default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def smtp_routes() -> list[dict]:
+    """The configured mail servers, in the order to try them. PURE apart from env."""
+    def route(prefix: str, name: str) -> dict | None:
+        host = (os.getenv(f"{prefix}HOST") or "").strip()
+        user = (os.getenv(f"{prefix}USER") or "").strip()
+        pwd = (os.getenv(f"{prefix}PASSWORD") or "").strip()
+        if not (host and user and pwd):
+            return None
+        port = int((os.getenv(f"{prefix}PORT") or "587").strip() or "587")
+        main_from = (os.getenv("SMTP_FROM") or os.getenv("SMTP_USER") or "").strip()
+        from_addr = (os.getenv(f"{prefix}FROM") or main_from or user).strip()
+        return {"name": name, "host": host, "port": port, "user": user, "password": pwd,
+                "from": from_addr, "tls": _truthy(os.getenv(f"{prefix}USE_TLS"))}
+    out = [r for r in (route("SMTP_", "main"), route("SMTP_BACKUP_", "backup")) if r]
+    if (os.getenv("SMTP_PREFER") or "").strip().lower() == "backup":
+        out.sort(key=lambda r: 0 if r["name"] == "backup" else 1)
+    return out
+
+
+def failover_worthy(err: BaseException) -> bool:
+    """True when the SERVER refused us (blocked account, login, outage) — worth
+    trying the backup. False when the server refused only this recipient."""
+    if isinstance(err, smtplib.SMTPRecipientsRefused):
+        return False
+    if isinstance(err, smtplib.SMTPResponseException):
+        detail = str(getattr(err, "smtp_error", b"") or "").lower()
+        code = int(getattr(err, "smtp_code", 0) or 0)
+        # 550 5.1.1 / "user unknown" / "mailbox unavailable" = this address only.
+        if code in (550, 551, 553) and any(w in detail for w in (
+                "5.1.1", "5.1.10", "user unknown", "no such user", "does not exist",
+                "mailbox unavailable", "invalid recipient", "recipient address rejected")):
+            return False
+    return True
+
+
+def _usable(routes: list[dict], now: float) -> list[dict]:
+    """Routes in order, a cooling-down one moved to the end (never dropped)."""
+    ready = [r for r in routes if _cooldown_until.get(r["name"], 0) <= now]
+    cooling = [r for r in routes if _cooldown_until.get(r["name"], 0) > now]
+    return ready + cooling
+
+
 def smtp_configured() -> bool:
     if not smtp_enabled():
         return False
-    host = (os.getenv("SMTP_HOST") or "").strip()
-    user = (os.getenv("SMTP_USER") or "").strip()
-    pwd = (os.getenv("SMTP_PASSWORD") or "").strip()
-    return bool(host and user and pwd)
+    return bool(smtp_routes())
 
 
 def send_email(to_address: str, subject: str, body_text: str, body_html: str | None = None,
@@ -57,12 +114,8 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
     except Exception:  # noqa: BLE001 — never let the check stop mail
         logger.debug("smtp: stopped-login check failed", exc_info=True)
 
-    host = (os.getenv("SMTP_HOST") or "").strip()
-    port = int((os.getenv("SMTP_PORT") or "587").strip() or "587")
-    user = (os.getenv("SMTP_USER") or "").strip()
-    pwd = (os.getenv("SMTP_PASSWORD") or "").strip()
-    from_addr = (os.getenv("SMTP_FROM") or user).strip()
-    use_tls = (os.getenv("SMTP_USE_TLS", "true").strip().lower() in {"1", "true", "yes", "on"})
+    routes = smtp_routes()
+    from_addr = routes[0]["from"]
 
     if attachments:
         # mixed container wrapping the alternative body + file parts
@@ -137,22 +190,36 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
         rname = (reply_to_name or "").strip()
         msg["Reply-To"] = formataddr((rname, actor)) if rname else actor
 
-    def _deliver(message) -> None:
-        if use_tls and port == 465:
+    def _deliver(message, r: dict) -> None:
+        if r["tls"] and r["port"] == 465:
             context = ssl.create_default_context()
-            with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as server:
-                server.login(user, pwd)
-                server.sendmail(from_addr, [to_address], message.as_string())
+            with smtplib.SMTP_SSL(r["host"], r["port"], context=context, timeout=30) as server:
+                server.login(r["user"], r["password"])
+                server.sendmail(r["from"], [to_address], message.as_string())
         else:
-            with smtplib.SMTP(host, port, timeout=30) as server:
-                if use_tls:
+            with smtplib.SMTP(r["host"], r["port"], timeout=30) as server:
+                if r["tls"]:
                     server.starttls(context=ssl.create_default_context())
-                server.login(user, pwd)
-                server.sendmail(from_addr, [to_address], message.as_string())
+                server.login(r["user"], r["password"])
+                server.sendmail(r["from"], [to_address], message.as_string())
 
-    try:
+    def _domain(addr: str) -> str:
+        return addr.rsplit("@", 1)[-1].lower() if "@" in addr else ""
+
+    def _send_via(r: dict) -> None:
+        # A route verified for ANOTHER domain (e.g. SES on karnexgroup.com while
+        # ZeptoMail is on karnex.in) must put its own address in From — a
+        # provider refuses a From it has not verified. The person who triggered
+        # the mail (or the main From) moves to Reply-To, so replies still reach them.
+        if _domain(r["from"]) and _domain(r["from"]) != _domain(send_as):
+            reply = actor or send_as
+            for h in ("From", "Reply-To"):
+                del msg[h]
+            msg["From"] = formataddr((display, r["from"])) if display else r["from"]
+            rname = (reply_to_name or "").strip() if actor else ""
+            msg["Reply-To"] = formataddr((rname, reply)) if rname else reply
         try:
-            _deliver(msg)
+            _deliver(msg, r)
         except smtplib.SMTPResponseException as err:
             # Office 365 without Send-As: "5.7.60 ... permissions to send as
             # this sender". Fall back to SMTP_FROM with the actor on Reply-To
@@ -167,15 +234,36 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
                 if actor and "Reply-To" not in msg:
                     rname = (reply_to_name or "").strip()
                     msg["Reply-To"] = formataddr((rname, actor)) if rname else actor
-                _deliver(msg)
+                _deliver(msg, r)
             else:
                 raise
-        logger.info("smtp.sent", extra={"event": "smtp.sent", "to": to_address, "subject": subject[:80],
-                                        "from": send_as})
-        return {"ok": True}
-    except Exception as err:
-        logger.warning("smtp.failed", extra={"event": "smtp.failed", "to": to_address, "error": str(err)})
-        return {"ok": False, "error": str(err)}
+
+    import time as _time
+    errors: list[str] = []
+    ordered = _usable(routes, _time.time())
+    for i, r in enumerate(ordered):
+        try:
+            _send_via(r)
+            _cooldown_until.pop(r["name"], None)
+            logger.info("smtp.sent", extra={"event": "smtp.sent", "to": to_address, "subject": subject[:80],
+                                            "from": send_as, "via": r["name"], "host": r["host"]})
+            out: dict[str, Any] = {"ok": True, "via": r["name"]}
+            if i:
+                out["fallback"] = True
+            return out
+        except Exception as err:  # noqa: BLE001 — try the next server, else report
+            errors.append(f"{r['name']} ({r['host']}): {err}")
+            more = i + 1 < len(ordered)
+            if not failover_worthy(err):
+                logger.warning("smtp.failed", extra={"event": "smtp.failed", "to": to_address,
+                                                     "via": r["name"], "error": str(err)})
+                return {"ok": False, "error": str(err), "via": r["name"]}
+            if more:
+                _cooldown_until[r["name"]] = _time.time() + PRIMARY_COOLDOWN_S
+                logger.warning("smtp.failover", extra={"event": "smtp.failover", "to": to_address,
+                                                       "from_route": r["name"], "error": str(err)[:300]})
+    logger.warning("smtp.failed", extra={"event": "smtp.failed", "to": to_address, "error": " | ".join(errors)})
+    return {"ok": False, "error": " | ".join(errors)}
 
 
 def smtp_login_test() -> dict[str, Any]:
@@ -183,29 +271,31 @@ def smtp_login_test() -> dict[str, Any]:
     answer so an operator can distinguish "wrong token" from "host unreachable"
     without digging through worker logs. Added 26 Aug 2026, when a revoked
     ZeptoMail token failed every queued mail with (535, Authentication Failed)
-    and the only symptom in the UI was mails stuck at Queued."""
+    and the only symptom in the UI was mails stuck at Queued.
+    22 Dec 2026: tests EVERY configured server (main + backup); ok when one answers."""
     if not smtp_enabled():
         return {"ok": False, "error": "SMTP_ENABLED is not true"}
-    host = (os.getenv("SMTP_HOST") or "").strip()
-    port = int((os.getenv("SMTP_PORT") or "587").strip() or "587")
-    user = (os.getenv("SMTP_USER") or "").strip()
-    pwd = (os.getenv("SMTP_PASSWORD") or "").strip()
-    use_tls = (os.getenv("SMTP_USE_TLS", "true").strip().lower() in {"1", "true", "yes", "on"})
-    if not (host and user and pwd):
+    routes = smtp_routes()
+    if not routes:
         return {"ok": False, "error": "SMTP not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD)."}
-    try:
-        if use_tls and port == 465:
-            context = ssl.create_default_context()
-            with smtplib.SMTP_SSL(host, port, context=context, timeout=15) as server:
-                server.login(user, pwd)
-        else:
-            with smtplib.SMTP(host, port, timeout=15) as server:
-                if use_tls:
-                    server.starttls(context=ssl.create_default_context())
-                server.login(user, pwd)
-        return {"ok": True, "detail": f"Login accepted by {host}:{port} as {user}"}
-    except Exception as err:
-        return {"ok": False, "error": str(err)}
+    results = []
+    for r in routes:
+        try:
+            if r["tls"] and r["port"] == 465:
+                context = ssl.create_default_context()
+                with smtplib.SMTP_SSL(r["host"], r["port"], context=context, timeout=15) as server:
+                    server.login(r["user"], r["password"])
+            else:
+                with smtplib.SMTP(r["host"], r["port"], timeout=15) as server:
+                    if r["tls"]:
+                        server.starttls(context=ssl.create_default_context())
+                    server.login(r["user"], r["password"])
+            results.append({"route": r["name"], "ok": True, "detail": f"Login accepted by {r['host']}:{r['port']}"})
+        except Exception as err:  # noqa: BLE001
+            results.append({"route": r["name"], "ok": False, "error": f"{r['host']}:{r['port']} — {err}"})
+    ok = any(x["ok"] for x in results)
+    words = " · ".join(f"{x['route']}: {x.get('detail') or x.get('error')}" for x in results)
+    return {"ok": ok, "detail" if ok else "error": words, "routes": results}
 
 
 def send_password_reset_email(to_email: str, full_name: str, reset_url: str) -> dict[str, Any]:

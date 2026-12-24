@@ -355,6 +355,9 @@ def sync_library(db: Session, user=None) -> dict:
 
         mods = {m.item_id: m for m in db.execute(
             select(TrainingModule).where(TrainingModule.course_id == course.id)).scalars()}
+        # An order fixed by hand (0181) survives a sync; new folders go to the end.
+        keep_order = bool(course.custom_order)
+        next_pos = max((m.position or 0 for m in mods.values()), default=0)
         items = ms_graph.children(drive_id, folder["id"])
         subfolders = [i for i in items if i["folder"]]
         seen_mods: set[int] = set()
@@ -363,13 +366,18 @@ def sync_library(db: Session, user=None) -> dict:
             for idx, sub in enumerate(ordered, start=1):
                 pos, title = module_folder(sub["name"])
                 mod = mods.get(sub["id"])
+                is_new = mod is None
                 if mod is None:
                     mod = TrainingModule(course_id=course.id, item_id=sub["id"], title=title[:200])
                     db.add(mod)
                     counts["new_modules"] += 1
                 mod.title = title[:200] or sub["name"][:200]
                 mod.folder_name = sub["name"][:255]
-                mod.position = pos or idx
+                if not keep_order:
+                    mod.position = pos or idx
+                elif is_new:
+                    next_pos += 1
+                    mod.position = next_pos
                 mod.files = _folder_files(drive_id, sub["id"])
                 mod.active = True
                 mod.updated_at = now
@@ -612,6 +620,9 @@ def library(db: Session, *, include_inactive: bool = False) -> list[dict]:
         out.append({
             "id": c.id, "title": c.title, "description": c.description, "source": c.source,
             "folder_path": c.folder_path, "active": bool(c.active), "last_synced_at": _iso(c.last_synced_at),
+            "custom_order": bool(getattr(c, "custom_order", False)),
+            "order_set_by_name": getattr(c, "order_set_by_name", None),
+            "order_set_at": _iso(getattr(c, "order_set_at", None)),
             "modules": ms, "module_count": len(ms),
             "tests_approved": sum(m["tests_approved"] for m in ms),
             "tests_to_approve": sum(m["tests_to_approve"] for m in ms),
@@ -620,6 +631,43 @@ def library(db: Session, *, include_inactive: bool = False) -> list[dict]:
             "learners": int(learners.get(c.id, 0)),
         })
     return out
+
+
+# ------------------------------------------------------------------ module order (21 Dec 2026)
+def set_course_order(db: Session, course: TrainingCourse, module_ids: list[int], *, user=None) -> list[TrainingModule]:
+    """Make `module_ids` the course's default order (Admin / RMG). Every active module
+    must be listed once; switched-off modules keep a place after them. A OneDrive sync
+    keeps this order (`custom_order`). Trainees already learning keep their own order."""
+    mods = list(db.execute(select(TrainingModule).where(TrainingModule.course_id == course.id)
+                           .order_by(TrainingModule.position, TrainingModule.id)).scalars())
+    active = {m.id: m for m in mods if m.active}
+    wanted = [int(i) for i in module_ids]
+    if len(set(wanted)) != len(wanted) or set(wanted) != set(active):
+        raise HTTPException(status_code=400, detail="List every module of the course once, in the new order.")
+    for pos, mid in enumerate(wanted, start=1):
+        active[mid].position = pos
+    rest = [m for m in mods if not m.active]
+    for pos, m in enumerate(rest, start=len(wanted) + 1):
+        m.position = pos
+    course.custom_order = True
+    course.order_set_by_name = (getattr(user, "full_name", None) or getattr(user, "username", None) or None)
+    course.order_set_at = datetime.now(timezone.utc)
+    course.updated_at = course.order_set_at
+    db.commit()
+    return [active[i] for i in wanted]
+
+
+def reset_course_order(db: Session, course: TrainingCourse) -> None:
+    """Back to the OneDrive folder numbers ("03 - CAN-TP" → 3); the next sync keeps it in step."""
+    for m in db.execute(select(TrainingModule).where(TrainingModule.course_id == course.id)).scalars():
+        pos, _ = module_folder(m.folder_name or "")
+        if pos:                                  # a hand-made course keeps its own order
+            m.position = pos
+    course.custom_order = False
+    course.order_set_by_name = None
+    course.order_set_at = None
+    course.updated_at = datetime.now(timezone.utc)
+    db.commit()
 
 
 # ------------------------------------------------------------------ text for the AI

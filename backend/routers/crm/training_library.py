@@ -25,6 +25,10 @@ Services: `training_library` (folder → courses / modules / files), `training_a
     GET    /api/training-library/assignments               ?employee_id=
     GET    /api/training-library/results                   ?employee_id= — every test, question by question
     POST   /api/training-library/assignments               {employee_id, course_id, module_ids?, due_date?, …}
+                                                            module_ids in the order the trainee learns them
+    PUT    /api/training-library/assignments/{id}/order    {ids: progress ids} — reorder a training given
+    PUT    /api/training-library/courses/{id}/order        {ids: module ids} — the course's default order
+    DELETE /api/training-library/courses/{id}/order        back to the OneDrive folder order
     PUT    /api/training-library/assignments/{id}
     DELETE /api/training-library/assignments/{id}          cancel
 
@@ -101,12 +105,20 @@ class AssignIn(BaseModel):
     due_date: date | None = None
     note: str | None = Field(default=None, max_length=2000)
     require_pass: bool = False
+    #: 0183: FALSE = every module open at once.
+    in_order: bool = True
+
+
+class OrderIn(BaseModel):
+    """The new order: module ids (a course) or progress row ids (a training given)."""
+    ids: list[int] = Field(min_length=1, max_length=200)
 
 
 class AssignUpdate(BaseModel):
     due_date: date | None = None
     note: str | None = Field(default=None, max_length=2000)
     require_pass: bool | None = None
+    in_order: bool | None = None
 
 
 def _graph_call(fn, *a, **kw):
@@ -186,6 +198,24 @@ def update_course(course_id: int, body: CourseIn, db: Session = Depends(get_crm_
 def delete_course(course_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
     lib.delete_course(db, lib.course_or_404(db, course_id))
     return envelope(data=None, message="Course deleted")
+
+
+@router.put("/courses/{course_id}/order")
+def set_course_order(course_id: int, body: OrderIn, db: Session = Depends(get_crm_db),
+                     user: CurrentUser = Depends(WRITE)):
+    """The course's default order (21 Dec 2026). New trainings start from it; a OneDrive
+    sync keeps it. Trainees already learning keep their own order."""
+    c = lib.course_or_404(db, course_id)
+    mods = lib.set_course_order(db, c, body.ids, user=user)
+    return envelope(data={"order": [m.title for m in mods]},
+                    message=f"{c.title}: module order saved. New trainings start in this order.")
+
+
+@router.delete("/courses/{course_id}/order")
+def reset_course_order(course_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(WRITE)):
+    c = lib.course_or_404(db, course_id)
+    lib.reset_course_order(db, c)
+    return envelope(data=None, message=f"{c.title}: back to the OneDrive folder order.")
 
 
 @router.post("/courses/{course_id}/modules")
@@ -346,7 +376,8 @@ def assign(body: AssignIn, db: Session = Depends(get_crm_db), user: CurrentUser 
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
     a = learning.assign(db, user, emp, lib.course_or_404(db, body.course_id), module_ids=body.module_ids,
-                        due_date=body.due_date, note=body.note, require_pass=body.require_pass, assigned_as="rmg")
+                        due_date=body.due_date, note=body.note, require_pass=body.require_pass, assigned_as="rmg",
+                        in_order=body.in_order)
     return envelope(data={"id": a.id}, message=f"{a.title} given to {learning._name(emp)}")
 
 
@@ -362,6 +393,24 @@ def update_assignment(assignment_id: int, body: AssignUpdate, db: Session = Depe
                       user: CurrentUser = Depends(WRITE)):
     learning.update(db, _assignment(db, assignment_id), **body.model_dump(exclude_unset=True))
     return envelope(data={"id": assignment_id}, message="Training updated")
+
+
+@router.put("/assignments/{assignment_id}/order")
+def reorder_assignment(assignment_id: int, body: OrderIn, db: Session = Depends(get_crm_db),
+                       user: CurrentUser = Depends(WRITE)):
+    """Change the module order of a training already given (21 Dec 2026). `ids` are its
+    progress rows; modules the trainee has started stay where they are."""
+    out = learning.reorder(db, _assignment(db, assignment_id), body.ids, user=user)
+    return envelope(data=out, message=_order_message(out))
+
+
+def _order_message(out: dict) -> str:
+    if not out["changed"]:
+        return "The order is the same as before."
+    msg = "New order saved — the trainee is told."
+    if out["kept_in_place"]:
+        msg += f" Already started, so kept in place: {', '.join(out['kept_in_place'])}."
+    return msg
 
 
 @router.delete("/assignments/{assignment_id}")

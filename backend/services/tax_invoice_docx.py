@@ -326,11 +326,7 @@ def _build_invoice_docx(inv: ti.Invoice) -> bytes:
     _para(pr, after=4)
     _run(pr, inv.title, bold=True, size=19, color=title_rgb)
     inner = right_w - 0.6
-    _label_value_rows(right, [
-        ("Invoice No.", inv.invoice_no), ("Invoice Date", inv.invoice_date),
-        ("P.O. No.", inv.po_no), ("P.O. Date", inv.po_date),
-        ("GSTIN No.", seller.get("gstin")), ("PAN No.", seller.get("pan")),
-    ], [2.3, inner - 2.3])
+    _label_value_rows(right, ti.header_meta_rows(inv, seller), [2.3, inner - 2.3])
 
     _gap(doc)
 
@@ -394,6 +390,16 @@ def _build_invoice_docx(inv: ti.Invoice) -> bytes:
             if not blank(b.pan):
                 _run(p, ("     PAN: " if not blank(b.gstn) else "PAN: "), size=8, color=MUTED_RGB)
                 _run(p, _clean(b.pan), size=8, bold=True)
+        # 24 Dec 2026 — a foreign buyer (VinFast): its Tax Code and country.
+        if not (blank(getattr(b, "tax_code", "")) and blank(getattr(b, "country", ""))):
+            p = _line(c, "", size=8, before=3)
+            if not blank(getattr(b, "tax_code", "")):
+                _run(p, "Tax Code: ", size=8, color=MUTED_RGB)
+                _run(p, _clean(b.tax_code), size=8, bold=True)
+            if not blank(getattr(b, "country", "")):
+                _run(p, ("     Country: " if not blank(getattr(b, "tax_code", "")) else "Country: "),
+                     size=8, color=MUTED_RGB)
+                _run(p, _clean(b.country), size=8, bold=True)
         if not blank(b.state_name):
             p = _line(c, "", size=8)
             _run(p, "State: ", size=8, color=MUTED_RGB)

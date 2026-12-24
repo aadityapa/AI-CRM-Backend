@@ -94,6 +94,9 @@ TABS: dict[str, str] = {
     "received-amounts": "Received Amount",
     "received-tds": "Received TDS",
     "expenses": "Expenses",
+    # 21 Dec 2026 — Task groups (like IBM DOORS). Every login sees the groups it
+    # was ADDED to; this tab at Create lets a role create groups. No form.
+    "task-groups": "Task groups",
 }
 
 # ------------------------------------------------------------------ Interview Platform tabs

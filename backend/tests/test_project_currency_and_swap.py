@@ -132,7 +132,8 @@ def test_a_zero_rated_invoice_prints_no_gst_rows_in_any_copy():
         lut_number="AD270",
     )
     rows = dict(ti.export_rows(inv))
-    assert rows["LUT No."] == "AD270" and rows["Billing currency"] == "US Dollar (USD)"
+    # 24 Dec 2026: the LUT ARN moved to the header, printed once.
+    assert "LUT No." not in rows and rows["Billing currency"] == "US Dollar (USD)"
     html = ti.render_invoice_html(inv)
     assert "EXPORT OF SERVICES<" in html and "UNDER LUT · NO GST" not in html and "Tax Amount (in Words)" not in html
     assert "CGST" not in html and "TOTAL AMOUNT PAYABLE" in html

@@ -55,6 +55,7 @@ from schemas.finance import (
     TdsPaymentIn,
 )
 from services import currency as _currency
+from services import zero_rated as _zero_rated
 from services import tax
 from services.crm_common import log_activity, next_sequence_number, paginate, save_upload
 from services.invoice_format import format_summary, normalize_invoice_format
@@ -147,6 +148,10 @@ def create_purchase_order(body: PurchaseOrderCreate, db: Session = Depends(get_c
     validate_branch(db, body.customer_id, body.billing_branch_id)
     validate_branch(db, body.customer_id, body.delivery_branch_id)
     validate_contact(db, body.customer_id, body.contact_person_id)
+    _zero_rated.check_zero_rated_po(db, customer_id=body.customer_id,
+                                    billing_branch_id=body.billing_branch_id,
+                                    currency=body.currency, tax_slab=body.tax_slab,
+                                    sez_supply=body.sez_supply)
     if body.employee_id is not None:
         from models import Employee
         if db.get(Employee, body.employee_id) is None:
@@ -186,7 +191,9 @@ def create_purchase_order(body: PurchaseOrderCreate, db: Session = Depends(get_c
         db.flush()
     log_po_activity(db, po.id, user.id, "PO_CREATED",
                     comment=f"Purchase order {po.po_number} created"
-                            + (f" in {po.currency}" if po.currency != "INR" else ""))
+                            + (f" in {po.currency}" if po.currency != "INR" else "")
+                            + (" · GST 0 %: supply to an SEZ unit under LUT"
+                               if body.sez_supply and _currency.is_zero_rated_slab(po.tax_slab) else ""))
     db.commit()
     db.refresh(po)
     return envelope(serialize_po(po, detail=True, db=db), "Purchase order created")
@@ -312,6 +319,13 @@ def po_expiry_report(days: int = 45, db: Session = Depends(get_crm_db),
     return envelope({"expired": expired, "expiring_soon": expiring_soon})
 
 
+@router.get("/zero-rated-audit")
+def zero_rated_audit(db: Session = Depends(get_crm_db),
+                     user: CurrentUser = Depends(role_required("Finance"))):
+    """24 Dec 2026: every GST 0 % PO of an Indian customer and the invoices on it."""
+    return envelope(_zero_rated.audit(db))
+
+
 @router.get("/purchase-orders/{po_id}")
 def get_purchase_order(po_id: int, db: Session = Depends(get_crm_db),
                        user: CurrentUser = Depends(PO_READ)):
@@ -402,6 +416,15 @@ def update_purchase_order(po_id: int, body: PurchaseOrderUpdate,
                     f"Cannot change the currency: {len(po.invoices)} invoice(s) exist on this PO"))
             po.currency = new_cur
 
+    # 24 Dec 2026: GST 0 % only for a foreign customer (or an SEZ unit under LUT).
+    old_zero = _currency.is_zero_rated_slab(po.tax_slab)
+    new_slab = data["tax_slab"] if "tax_slab" in data else po.tax_slab
+    if _currency.is_zero_rated_slab(new_slab) and (
+            not old_zero or any(k in data for k in ("customer_id", "billing_branch_id", "currency"))):
+        _zero_rated.check_zero_rated_po(db, customer_id=po.customer_id,
+                                        billing_branch_id=po.billing_branch_id,
+                                        currency=po.currency, tax_slab=new_slab,
+                                        sez_supply=bool(data.get("sez_supply")))
     if "tax_slab" in data or "inter_state" in data:
         if "tax_slab" in data:
             po.tax_slab = data["tax_slab"]
@@ -421,12 +444,20 @@ def update_purchase_order(po_id: int, body: PurchaseOrderUpdate,
         _currency.plan_shares([{"employee_id": s.employee_id, "amount": s.amount}
                                for s in po.employee_shares], po.total_value)
 
+    restamped: list[str] = []
+    if old_zero != _currency.is_zero_rated_slab(po.tax_slab):
+        db.flush()
+        restamped = _zero_rated.restamp_proformas(db, po)
+    data.pop("sez_supply", None)
     changed = ", ".join(sorted(data.keys())) or "nothing"
     log_po_activity(db, po.id, user.id, "PO_UPDATED",
-                    comment=f"Purchase order {po.po_number} updated ({changed})")
+                    comment=f"Purchase order {po.po_number} updated ({changed})"
+                            + (f" · Proforma(s) re-rated: {', '.join(restamped)}" if restamped else ""))
     db.commit()
     db.refresh(po)
-    return envelope(serialize_po(po, detail=True, db=db), "Purchase order updated")
+    return envelope(serialize_po(po, detail=True, db=db),
+                    "Purchase order updated" + (
+                        f" · GST on Proforma {', '.join(restamped)} updated to match" if restamped else ""))
 
 
 @router.delete("/purchase-orders/{po_id}")
@@ -669,6 +700,10 @@ def create_po_from_project(project_id: int, body: ProjectCreatePOIn,
     project = get_project_or_404(db, project_id)
     branch = primary_branch(db, project.customer_id)
     contact = primary_contact(db, project.customer_id, branch.id if branch else None)
+    _zero_rated.check_zero_rated_po(db, customer_id=project.customer_id,
+                                    billing_branch_id=branch.id if branch else None,
+                                    currency=getattr(project, "currency", None) or "INR",
+                                    tax_slab=body.tax_slab, sez_supply=body.sez_supply)
 
     po = PurchaseOrder(
         po_number=next_sequence_number(db, PurchaseOrder, PurchaseOrder.po_number, "PO"),

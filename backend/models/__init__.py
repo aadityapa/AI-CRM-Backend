@@ -80,3 +80,7 @@ from models.training_library import (  # noqa: F401
 from models.company_leave import (  # noqa: F401
     CompanyHoliday, CompanyLeavePolicy, CompanyLeaveRule, EmployeeMentor, MentorCheckin,
 )
+from models.task_groups import (  # noqa: F401
+    TaskActivity, TaskComment, TaskGroup, TaskGroupMember, TaskItem, TaskTestCase, TaskTestRun, TaskTestSpec,
+    TaskTestSpecFile,
+)
