@@ -31,6 +31,24 @@ def smtp_enabled() -> bool:
 PRIMARY_COOLDOWN_S = 600
 _cooldown_until: dict[str, float] = {}
 
+# 24 Dec 2026: mail goes out FROM the person who is logged in (pavan.sanap@karnex.in),
+# on EVERY server. A provider accepts that only once the person's domain is verified
+# with it, so: try the person's address; when the server refuses it, send the same mail
+# from the server's own address (person on Reply-To) and stop trying that domain there
+# for SEND_AS_RETRY_S. The day the domain is verified it starts working by itself.
+SEND_AS_RETRY_S = 900
+_send_as_refused_until: dict[tuple[str, str], float] = {}
+
+
+def _domain_of(addr: str) -> str:
+    return addr.rsplit("@", 1)[-1].strip().lower() if "@" in (addr or "") else ""
+
+
+def sender_refused(err: BaseException) -> bool:
+    """The server refused the FROM address (not the recipient, not the account)."""
+    detail = str(getattr(err, "smtp_error", b"") or err).lower()
+    return any(w in detail for w in ("5.7.60", "sendas", "send as", "not verified"))
+
 
 def _truthy(v: str | None, default: str = "true") -> bool:
     return (v if v is not None else default).strip().lower() in {"1", "true", "yes", "on"}
@@ -91,16 +109,12 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
     """`attachments`: optional list of (filename, content_bytes, mime_type) —
     e.g. ("invite.ics", b"BEGIN:VCALENDAR...", "text/calendar").
 
-    `from_name` / `reply_to` shape the HEADERS only. The envelope sender stays
-    SMTP_FROM so SPF and DKIM remain aligned with the tenant — Office 365
-    rejects a From: of another mailbox with "5.7.60 Client does not have
-    permissions to send as this sender" unless Send As has been granted.
-
-    So a recruiter-triggered mail goes out as:
-        From:     "Pavan Sanap (Karnex)" <SMTP_FROM>
+    `from_name` / `reply_to` shape the HEADERS only; the envelope sender stays the
+    server's own address, so bounces land in one place. A mail someone triggers goes out as
+        From: "Pavan Sanap (Karnex Orbit)" <pavan.sanap@karnex.in>
+    when the server accepts that address (its domain is verified there), else as
+        From:     "Pavan Sanap (Karnex Orbit)" <noreply@...>
         Reply-To: pavan.sanap@karnex.in
-    The candidate sees who is handling them, and hitting reply reaches that
-    person's own inbox rather than a shared one.
     """
     if not smtp_configured():
         return {"ok": False, "error": "SMTP not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD)."}
@@ -176,19 +190,25 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
     # every mail must come from whoever is logged in, not noreply@). SMTP_FROM
     # is on the verified domain by definition, so colleagues on it are safe to
     # send as; a refusal is caught below and retried from SMTP_FROM.
-    if not allowed_domains and "@" in from_addr:
-        allowed_domains = {from_addr.rsplit("@", 1)[-1].lower()}
+    if not allowed_domains:
+        allowed_domains = {_domain_of(r["from"]) for r in routes} - {""}
     actor = (reply_to or "").strip()
-    actor_domain = actor.rsplit("@", 1)[-1].lower() if "@" in actor else ""
-    send_as = actor if (actor and actor_domain in allowed_domains) else from_addr
+    actor_domain = _domain_of(actor)
+    personal = bool(actor and actor_domain in allowed_domains)
 
     display = (from_name or "").strip()
-    msg["From"] = formataddr((display, send_as)) if display else send_as
     msg["To"] = to_address
-    # Reply-To is redundant once From IS the actor; only add it when they differ.
-    if actor and actor.lower() != send_as.lower():
-        rname = (reply_to_name or "").strip()
-        msg["Reply-To"] = formataddr((rname, actor)) if rname else actor
+
+    def _set_sender(sender: str) -> None:
+        """From = `sender`; Reply-To = the person (or the main address) when that differs."""
+        for h in ("From", "Reply-To"):
+            del msg[h]
+        msg["From"] = formataddr((display, sender)) if display else sender
+        # Reply-To is redundant once From IS the actor; only add it when they differ.
+        reply = actor or (from_addr if _domain_of(from_addr) != _domain_of(sender) else "")
+        if reply and reply.lower() != sender.lower():
+            rname = (reply_to_name or "").strip() if actor else ""
+            msg["Reply-To"] = formataddr((rname, reply)) if rname else reply
 
     def _deliver(message, r: dict) -> None:
         if r["tls"] and r["port"] == 465:
@@ -203,50 +223,38 @@ def send_email(to_address: str, subject: str, body_text: str, body_html: str | N
                 server.login(r["user"], r["password"])
                 server.sendmail(r["from"], [to_address], message.as_string())
 
-    def _domain(addr: str) -> str:
-        return addr.rsplit("@", 1)[-1].lower() if "@" in addr else ""
-
-    def _send_via(r: dict) -> None:
-        # A route verified for ANOTHER domain (e.g. SES on karnexgroup.com while
-        # ZeptoMail is on karnex.in) must put its own address in From — a
-        # provider refuses a From it has not verified. The person who triggered
-        # the mail (or the main From) moves to Reply-To, so replies still reach them.
-        if _domain(r["from"]) and _domain(r["from"]) != _domain(send_as):
-            reply = actor or send_as
-            for h in ("From", "Reply-To"):
-                del msg[h]
-            msg["From"] = formataddr((display, r["from"])) if display else r["from"]
-            rname = (reply_to_name or "").strip() if actor else ""
-            msg["Reply-To"] = formataddr((rname, reply)) if rname else reply
-        try:
-            _deliver(msg, r)
-        except smtplib.SMTPResponseException as err:
-            # Office 365 without Send-As: "5.7.60 ... permissions to send as
-            # this sender". Fall back to SMTP_FROM with the actor on Reply-To
-            # rather than losing the mail.
-            detail = str(getattr(err, "smtp_error", b"") or err)
-            if send_as.lower() != from_addr.lower() and ("5.7.60" in detail or "SendAs" in detail
-                                                          or "send as" in detail.lower()):
-                logger.warning("smtp.send_as_refused", extra={"event": "smtp.send_as_refused",
-                                                              "actor": send_as, "error": detail[:200]})
-                del msg["From"]
-                msg["From"] = formataddr((display, from_addr)) if display else from_addr
-                if actor and "Reply-To" not in msg:
-                    rname = (reply_to_name or "").strip()
-                    msg["Reply-To"] = formataddr((rname, actor)) if rname else actor
-                _deliver(msg, r)
-            else:
-                raise
-
     import time as _time
+
+    def _send_via(r: dict) -> str:
+        """Send through one server; returns the address the mail went out from."""
+        key = (r["name"], actor_domain)
+        if personal and actor.lower() != r["from"].lower() \
+                and _send_as_refused_until.get(key, 0) <= _time.time():
+            _set_sender(actor)
+            try:
+                _deliver(msg, r)
+                _send_as_refused_until.pop(key, None)
+                return actor
+            except smtplib.SMTPResponseException as err:
+                if not sender_refused(err):
+                    raise
+                logger.warning("smtp.send_as_refused", extra={
+                    "event": "smtp.send_as_refused", "actor": actor, "via": r["name"],
+                    "error": str(getattr(err, "smtp_error", b"") or err)[:200]})
+                _send_as_refused_until[key] = _time.time() + SEND_AS_RETRY_S
+        # The server's own address, always accepted; replies still reach the person.
+        _set_sender(r["from"])
+        _deliver(msg, r)
+        return r["from"]
+
     errors: list[str] = []
     ordered = _usable(routes, _time.time())
     for i, r in enumerate(ordered):
         try:
-            _send_via(r)
+            sent_from = _send_via(r)
             _cooldown_until.pop(r["name"], None)
             logger.info("smtp.sent", extra={"event": "smtp.sent", "to": to_address, "subject": subject[:80],
-                                            "from": send_as, "via": r["name"], "host": r["host"]})
+                                            "from": sent_from, "via": r["name"], "host": r["host"]})
             out: dict[str, Any] = {"ok": True, "via": r["name"]}
             if i:
                 out["fallback"] = True

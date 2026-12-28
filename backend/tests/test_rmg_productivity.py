@@ -327,7 +327,8 @@ def test_only_rmg_admin_and_ceo(db):
             gate(user=CurrentUser(id=1, username="u", full_name="U", roles={role}))
         assert e.value.status_code == 403
     src = inspect.getsource(reports)
-    assert src.count("Depends(RMG_PRODUCTIVITY)") == src.count('"/rmg-productivity') == 5
+    # five for RMG + Admin / CEO; the two "names" routes are Admin / CEO only (tested below)
+    assert src.count("Depends(RMG_PRODUCTIVITY)") == 5 == src.count('"/rmg-productivity') - 2
 
 
 def test_the_excel_has_the_sheet_s_rows_and_the_same_figures(db):
@@ -394,3 +395,57 @@ def test_an_approved_offer_counts_before_the_person_joins(db):
     assert m(x, "offers")["value"] == 1 and m(rep(db, "2026-10"), "offers")["value"] == 0
     joined = next(q for q in x["ratios"] if q["key"] == "joining_rate")
     assert joined["value"] == 0.0 and joined["of"] == [0, 1]
+
+
+# ------------------------------------------------------------------ Admin chooses the names
+
+def _names(db):
+    return rp.names_page(db, today=TODAY, now=NOW)
+
+
+def test_admin_takes_a_name_out_and_the_work_stays_in_the_total(db):
+    r = pos(db, at(11, 1))
+    for i, uid in enumerate((AMIT, RAJU, RAJU)):
+        screen(db, cand(db, r, f"C{i}"), uid, at(11, 5))
+    before = rep(db)
+    assert {p["user_id"] for p in before["people"]} == {AMIT, RAJU} and before["can_manage_names"] is True
+    assert rep(db, user=amit)["can_manage_names"] is False
+    rp.save_names(db, admin, [RAJU], [])
+    after = rep(db)
+    assert [p["user_id"] for p in after["people"]] == [AMIT]
+    assert m(after, "screened")["value"] == m(before, "screened")["value"] == 3   # the team figure does not move
+    with pytest.raises(HTTPException) as e:
+        rep(db, person=RAJU)
+    assert e.value.status_code == 404
+    row = next(p for p in _names(db)["people"] if p["user_id"] == RAJU)
+    assert row["shown"] is False and row["automatic"] and row["screened"] == 2    # still there to put back
+    rp.save_names(db, admin, [], [])
+    assert {p["user_id"] for p in rep(db)["people"]} == {AMIT, RAJU}
+
+
+def test_admin_puts_a_name_in_and_test_logins_are_never_offered(db):
+    page = _names(db)
+    assert [p["user_id"] for p in page["people"]] == [AMIT]
+    assert {o["user_id"] for o in page["others"]} == {RAJU, TA, ADMIN}            # not the Test login
+    rp.save_names(db, admin, [], [TA])
+    tara = next(p for p in rep(db)["people"] if p["user_id"] == TA)
+    assert tara["put_in"] is True and tara["is_rmg"] is False
+    assert TA not in {o["user_id"] for o in _names(db)["others"]}
+
+
+def test_names_are_checked_logged_and_admin_only(db):
+    for hidden, added in (([999], []), ([AMIT], [AMIT])):
+        with pytest.raises(HTTPException) as e:
+            rp.save_names(db, admin, hidden, added)
+        assert e.value.status_code == 400
+    rp.save_names(db, admin, [RAJU], [TA])
+    from models import UserAccessLog
+    log = db.execute(sa.select(UserAccessLog)).scalars().all()
+    assert [x.action for x in log] == ["settings.rmg_names"]
+    assert "Raju Gaikwad" in log[0].summary and "Tara TA" in log[0].summary
+    rp.save_names(db, admin, [RAJU], [TA])                                        # nothing changed, nothing logged
+    assert len(db.execute(sa.select(UserAccessLog)).scalars().all()) == 1
+    from routers.crm import reports
+    src = inspect.getsource(reports)
+    for name in ("def rmg_productivity_names", "def rmg_productivity_save_names"):
+        assert "Depends(role_required())" in src[src.index(name):][:300]

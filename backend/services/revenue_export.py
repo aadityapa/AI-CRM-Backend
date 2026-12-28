@@ -153,6 +153,38 @@ def build_tracker_workbook(tracker: dict) -> bytes:
     return buf.getvalue()
 
 
+def build_deployed_workbook(data: dict, group: str | None = None) -> bytes:
+    """Deployed heads vs invoices (28 Dec 2026) — the table's own Excel button. `group`
+    = only invoiced / pending / not_needed, as chosen on the page."""
+    from services.deployed_invoices import summarise
+
+    rows = [r for r in data["rows"] if not group or r["group"] == group]
+    c = summarise(rows)
+    wb = Workbook()
+    wb.remove(wb.active)
+    ws = _sheet(wb, "Deployed vs invoices",
+                ["Employee", "Emp ID", "Customer", "Project", "Work month", "On project from", "To",
+                 "Timesheet", "Tax invoice no.", "Invoice date", "Amount before GST", "Status", "Whose move"],
+                [[r["employee"], _n(r["employee_code"]), _n(r["customer"]), _n(r["project"]), r["month_label"],
+                  r["from"], r["to"], r["timesheet_status"] or "Not created",
+                  ", ".join(i["number"] or "" for i in r["invoices"]),
+                  ", ".join(i["date"] or "" for i in r["invoices"]),
+                  r["amount"] if r["invoices"] else "", r["state_label"], r["owner"]] for r in rows]
+                + [["Total", "", "", "", "", "", "", "", f"{c['invoices']} invoices", "", c["amount"],
+                    f"{c['invoiced']} invoiced · {c['pending']} not invoiced · {c['not_needed']} no invoice needed", ""]],
+                {11: MONEY2})
+    for cell in ws[ws.max_row]:
+        cell.font = Font(bold=True)
+        cell.fill = TOTAL_FILL
+    if data["other_invoices"] and not group:
+        _sheet(wb, "Other invoices", ["Invoice no.", "Date", "Employee", "Customer", "Project", "Amount before GST", "Why"],
+               [[_n(o["number"]), _n(o["date"]), _n(o["employee"]), _n(o["customer"]), _n(o["project"]),
+                 o["amount"], o["reason"]] for o in data["other_invoices"]], {6: MONEY2})
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def build_revenue_workbook(report: dict, placements: dict | None = None,
                            tracker: dict | None = None) -> bytes:
     h, t, m, c, f, a = (report["headline"], report["targets"], report["margin"], report["collections"],
@@ -189,7 +221,7 @@ def build_revenue_workbook(report: dict, placements: dict | None = None,
            ["Net cash position", report["cashflow"]["net_total_at_pace"]],
            ["Avg days paid late", report["cashflow"]["slip_days"]]]
           if report.get("cashflow") else []),
-        ["Deployed headcount", report["efficiency"]["deployed_heads"]],
+        ["Deployed headcount (today)", report["efficiency"]["deployed_heads"]],
         ["Revenue per head", _n(report["efficiency"]["revenue_per_head"])],
         ["Approved, not invoiced", report["pipeline"]["approved_uninvoiced"]["amount"]],
         ["Active PO balance", report["pipeline"]["active_po_balance"]],

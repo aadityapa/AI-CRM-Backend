@@ -15,8 +15,9 @@ from crm_deps import CurrentUser, any_crm_role, gated_read, get_crm_db, not_hidd
 from models import AppSetting
 from schemas.common import envelope
 from services import reports as svc
+from services.deployed_invoices import GROUPS, deployed_invoices
 from services.placements_report import placements_report
-from services.revenue_export import build_revenue_workbook, build_tracker_workbook
+from services.revenue_export import build_deployed_workbook, build_revenue_workbook, build_tracker_workbook
 from services.revenue_invoice_tracker import invoice_tracker
 from services.revenue_report import (
     TARGET_FY_KEY, TARGET_FY_PREFIX, TARGET_MONTH_KEY, TARGET_MONTH_PREFIX, Month, Period, fy_for,
@@ -239,6 +240,28 @@ def rmg_productivity_entry(payload: RmgEntryIn, db: Session = Depends(get_crm_db
     return envelope(data, message="Saved in the report")
 
 
+class RmgNamesIn(BaseModel):
+    #: Logins taken out of the names list / put in beside the automatic ones.
+    hidden: list[int] = Field(default_factory=list, max_length=500)
+    added: list[int] = Field(default_factory=list, max_length=500)
+
+
+@router.get("/rmg-productivity/names")
+def rmg_productivity_names(db: Session = Depends(get_crm_db), user: CurrentUser = Depends(role_required())):
+    """Whose names the report lists — Admin / CEO only."""
+    from services import rmg_productivity as rp
+    return envelope(rp.names_page(db))
+
+
+@router.put("/rmg-productivity/names")
+def rmg_productivity_save_names(payload: RmgNamesIn, db: Session = Depends(get_crm_db),
+                                user: CurrentUser = Depends(role_required())):
+    from services import rmg_productivity as rp
+    data = rp.save_names(db, user, payload.hidden, payload.added)
+    db.commit()
+    return envelope(data, message="Names saved")
+
+
 @router.get("/rmg-productivity/export.xlsx")
 @_rl.limit(REPORT_RATE)
 def rmg_productivity_export(
@@ -389,6 +412,39 @@ def revenue_invoice_tracker(
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition":
                      f'attachment; filename="karnex-invoice-tracker-{data["period_key"]}.xlsx"'},
+        )
+    return envelope(data)
+
+
+@router.get("/revenue/deployed-invoices")
+@_rl.limit(REPORT_RATE)
+def revenue_deployed_invoices(
+    request: Request,  # required by slowapi when the limiter is active
+    month: str | None = Query(None, description="YYYY-MM anchor; blank = current month"),
+    period: str | None = Query(None, description="month | quarter | fy (default month)"),
+    customer_id: int | None = Query(None, ge=1),
+    project_id: int | None = Query(None, ge=1),
+    branch_id: int | None = Query(None, ge=0),
+    group: str | None = Query(None, description="xlsx only: invoiced | pending | not_needed"),
+    format: str | None = Query(None, description="xlsx = download the table as Excel"),
+    db: Session = Depends(get_crm_db),
+    user: CurrentUser = Depends(REVENUE_READ),   # same readers as the page
+):
+    """Who was deployed in the period and which of them have a tax invoice for it
+    (28 Dec 2026) — `services.deployed_invoices` holds the rules."""
+    if group and group not in GROUPS:
+        raise HTTPException(status_code=400, detail=f"group must be one of {', '.join(GROUPS)}")
+    try:
+        data = deployed_invoices(db, month, period, customer_id=customer_id, project_id=project_id,
+                                 branch_id=branch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if (format or "").lower() == "xlsx":
+        return Response(
+            content=build_deployed_workbook(data, group),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition":
+                     f'attachment; filename="karnex-deployed-vs-invoices-{data["period_key"]}.xlsx"'},
         )
     return envelope(data)
 

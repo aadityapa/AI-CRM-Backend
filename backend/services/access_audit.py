@@ -56,6 +56,7 @@ ACTIONS: dict[str, str] = {
     "template.deleted": "Template deleted",
     "approval.rule": "Approval rule changed",
     "settings.ai_engine": "AI interview model changed",
+    "settings.rmg_names": "RMG Productivity names changed",
 }
 
 #: Grouping for the filter chips.
@@ -68,7 +69,7 @@ ACTION_GROUPS: dict[str, tuple[str, ...]] = {
     "roles": ("role.created", "role.updated", "role.deleted", "role.members", "role.stages",
               "template.created", "template.updated", "template.deleted", "approval.rule"),
     # 9 Oct 2026: who switched the AI interview model, and from what to what.
-    "settings": ("settings.ai_engine",),
+    "settings": ("settings.ai_engine", "settings.rmg_names"),
 }
 
 

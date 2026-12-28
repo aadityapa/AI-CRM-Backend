@@ -19,9 +19,11 @@ def env(monkeypatch):
     monkeypatch.setenv("SMTP_BACKUP_USER", "AKIAXX")
     monkeypatch.setenv("SMTP_BACKUP_PASSWORD", "ses")
     em._cooldown_until.clear()
+    em._send_as_refused_until.clear()
     monkeypatch.setattr("services.email_block.is_blocked", lambda *_: False, raising=False)
     yield
     em._cooldown_until.clear()
+    em._send_as_refused_until.clear()
 
 
 class FakeSMTP:
@@ -109,15 +111,73 @@ class Capture(FakeSMTP):
         Capture.bodies.append((self.host, frm, body))
 
 
-def test_backup_on_another_domain_sends_from_its_own_address(monkeypatch):
-    monkeypatch.setattr(smtplib, "SMTP", Capture)
-    Capture.bodies = []
-    FakeSMTP.refuse = {"smtp.zeptomail.in": smtplib.SMTPDataError(554, b"blocked")}
+UNVERIFIED = smtplib.SMTPDataError(554, b"Message rejected: Email address is not verified. "
+                                   b"The following identities failed the check in region AP-SOUTH-1: karnex.in")
+
+
+@pytest.fixture
+def ses_first(monkeypatch):
+    """Production since 24 Dec: Amazon SES first, its own address on karnexgroup.com."""
+    monkeypatch.setattr(smtplib, "SMTP", Ses)
     monkeypatch.setenv("SMTP_BACKUP_FROM", "noreply@karnexgroup.com")
-    out = em.send_email("c@x.com", "Hi", "body", from_name="Pavan (Karnex Orbit)",
-                        reply_to="pavan.sanap@karnex.in", reply_to_name="Pavan")
-    assert out["via"] == "backup"
-    host, frm, body = Capture.bodies[-1]
+    monkeypatch.setenv("SMTP_PREFER", "backup")
+    Capture.bodies, FakeSMTP.refuse, Ses.tries, Ses.verified = [], {}, 0, {"karnexgroup.com"}
+    return Ses
+
+
+class Ses(Capture):
+    """Refuses a From header on a domain that is not verified, like Amazon SES."""
+    verified: set = set()
+    tries = 0
+
+    def sendmail(self, frm, to, body):
+        Ses.tries += 1
+        dom = body.split("From: ", 1)[1].split("\n", 1)[0].rsplit("@", 1)[1].strip("> \r")
+        if dom not in Ses.verified:
+            raise UNVERIFIED
+        super().sendmail(frm, to, body)
+
+
+def _send(**kw):
+    return em.send_email("c@x.com", "Hi", "body", from_name="Pavan (Karnex Orbit)",
+                         **{"reply_to": "pavan.sanap@karnex.in", "reply_to_name": "Pavan", **kw})
+
+
+def test_until_the_domain_is_verified_the_mail_still_goes_from_noreply(ses_first):
+    assert _send() == {"ok": True, "via": "backup"}
+    _, frm, body = Capture.bodies[-1]
     assert frm == "noreply@karnexgroup.com"
     assert 'From: "Pavan (Karnex Orbit)" <noreply@karnexgroup.com>' in body
     assert "Reply-To: Pavan <pavan.sanap@karnex.in>" in body
+    assert body.count("From: ") == 1 and body.count("Reply-To: ") == 1
+    # the refused domain is not tried again on every mail
+    before = Ses.tries
+    _send()
+    assert Ses.tries == before + 1
+
+
+def test_once_verified_the_mail_goes_from_the_person_logged_in(ses_first):
+    _send()
+    Ses.verified.add("karnex.in")
+    em._send_as_refused_until.clear()          # = 15 minutes later
+    assert _send() == {"ok": True, "via": "backup"}
+    _, frm, body = Capture.bodies[-1]
+    assert 'From: "Pavan (Karnex Orbit)" <pavan.sanap@karnex.in>' in body
+    assert "Reply-To" not in body
+    assert frm == "noreply@karnexgroup.com"    # bounces keep landing in one place
+
+
+def test_a_system_mail_and_an_outside_address_stay_on_noreply(ses_first):
+    Ses.verified.add("karnex.in")
+    _send(reply_to=None, reply_to_name=None)
+    assert "<noreply@karnexgroup.com>" in Capture.bodies[-1][2] and "Reply-To" not in Capture.bodies[-1][2]
+    _send(reply_to="someone@gmail.com")
+    body = Capture.bodies[-1][2]
+    assert "<noreply@karnexgroup.com>" in body and "Reply-To: Pavan <someone@gmail.com>" in body
+
+
+def test_a_blocked_account_still_fails_over(ses_first):
+    Ses.verified.add("karnex.in")
+    FakeSMTP.refuse = {"email-smtp.ap-south-1.amazonaws.com": smtplib.SMTPDataError(554, b"5.7.1 blocked")}
+    assert _send() == {"ok": True, "via": "main", "fallback": True}
+    assert "<pavan.sanap@karnex.in>" in Capture.bodies[-1][2]

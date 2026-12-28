@@ -350,6 +350,9 @@ class Book:
     entries: dict[M, dict[int, dict]] = field(default_factory=dict)
     pending_openings: dict[M, tuple[int, int]] = field(default_factory=dict)
     po_ending: dict[M, int] = field(default_factory=lambda: defaultdict(int))
+    #: Everyone Orbit puts in the list by itself, and the RMG role among them.
+    auto_ids: set[int] = field(default_factory=set)
+    rmg_ids: set[int] = field(default_factory=set)
 
     def end_of(self, m: M) -> date:
         return min(m.last, self.today)
@@ -851,8 +854,25 @@ def rmg_user_ids(db: Session) -> set[int]:
     return {int(i) for i in _user_ids_in_role(db, "RMG")} - inactive_user_ids(db)
 
 
+#: One row per login Admin decided about: config {"show": true | false}.
+NAME_KEY = "rmg_productivity_name"
+
+
+def names_setting(db: Session) -> dict[str, set[int]]:
+    """Admin's own changes to the list: names taken out, names put in."""
+    out: dict[str, set[int]] = {"hidden": set(), "added": set()}
+    for uid, cfg in db.execute(select(UserTablePreference.user_id, UserTablePreference.config)
+                               .where(UserTablePreference.table_key == NAME_KEY)).all():
+        show = cfg.get("show") if isinstance(cfg, dict) else None
+        if show is not None:
+            out["added" if show else "hidden"].add(int(uid))
+    return out
+
+
 def _people(c: _Ctx) -> list[dict]:
-    """Every RMG login, plus anyone else who screened in the window (GM …)."""
+    """Every RMG login, plus anyone else who screened in the window (GM …),
+    less the names Admin took out, plus the ones Admin put in. A name taken out
+    only leaves the LIST: the work stays in the team's figures."""
     book = c.book
     role = rmg_user_ids(c.db)
     # Anyone who ever screened, not only in the months shown: a person picked in
@@ -860,15 +880,69 @@ def _people(c: _Ctx) -> list[dict]:
     seen = {int(r[3]) for r in c.profiles if r[3]}
     seen |= {u for rows in book.recs["screened"].values() for r in rows for u in r.uids}
     seen |= {u for e in book.entries.values() for u in e}
+    book.auto_ids, book.rmg_ids = (role | seen) - c.tests, role
+    own = names_setting(c.db)
     out = []
-    for uid in role | seen:
+    for uid in (book.auto_ids | own["added"]) - own["hidden"] - c.tests:
         name = book.names.get(uid) or f"User #{uid}"
-        if uid in c.tests:
-            continue
-        out.append({"user_id": uid, "name": name, "is_rmg": uid in role,
+        out.append({"user_id": uid, "name": name, "is_rmg": uid in role, "put_in": uid in own["added"],
                     "figures": {k: book.value(k, book.month, uid) for k in PERSON_KEYS}})
     out.sort(key=lambda p: (-(p["figures"].get("screened") or 0), p["name"].lower()))
     return out
+
+
+# ------------------------------------------------------------------ whose names are shown (Admin / CEO)
+
+def names_page(db: Session, *, today: date | None = None, now: datetime | None = None) -> dict:
+    """Every name that can be in the list, shown or taken out, and the other
+    active logins Admin may put in."""
+    from services.requirement_assignments import inactive_user_ids
+    today = today or now_ist().date()
+    book = build(db, M.of(today), today=today, now=now)
+    own, off, users = names_setting(db), inactive_user_ids(db), _users(db)
+    name = {i: u["name"] for i, u in users.items()}
+
+    def row(uid: int) -> dict:
+        return {"user_id": uid, "name": name.get(uid) or f"User #{uid}", "is_rmg": uid in book.rmg_ids,
+                "login_off": uid in off, "automatic": uid in book.auto_ids, "shown": uid not in own["hidden"],
+                "screened": book.to_date("screened", book.month, uid) or 0}
+    listed = book.auto_ids | {i for i in own["added"] | own["hidden"] if i in name}
+    rows = sorted((row(i) for i in listed), key=lambda r: (not r["shown"], not r["is_rmg"], r["name"].lower()))
+    others = [{"user_id": i, "name": n} for i, n in name.items()
+              if i not in listed and i not in off and not _is_test(n)]
+    return {"people": rows, "others": sorted(others, key=lambda r: r["name"].lower()), "since": book.month.fy_start.label}
+
+
+def save_names(db: Session, user, hidden: list[int], added: list[int]) -> dict:
+    """Admin / CEO choose the names. Caller commits."""
+    name = {i: u["name"] for i, u in _users(db).items()}
+    out, inn = set(hidden or []), set(added or [])
+    if (out | inn) - set(name):
+        raise HTTPException(status_code=400, detail="One of these logins no longer exists. Open the list again.")
+    if out & inn:
+        raise HTTPException(status_code=400, detail="A name cannot be taken out and put in together")
+    old = names_setting(db)
+    rows = {int(r.user_id): r for r in db.execute(select(UserTablePreference).where(
+        UserTablePreference.table_key == NAME_KEY)).scalars()}
+    for uid, r in rows.items():
+        if uid not in out | inn:
+            db.delete(r)
+    for uid in out | inn:
+        cfg = {"show": uid in inn}
+        if uid in rows:
+            rows[uid].config = cfg
+        else:
+            db.add(UserTablePreference(user_id=uid, table_key=NAME_KEY, config=cfg))
+    db.flush()
+    words = lambda ids: ", ".join(sorted(name[i] for i in ids if i in name))  # noqa: E731
+    changes = [f"{w}: {words(ids)}" for w, ids in (
+        ("taken out", out - old["hidden"]), ("back in", (old["hidden"] - out) | (inn - old["added"])),
+        ("no longer added", old["added"] - inn - out)) if ids]
+    if changes:
+        from services import access_audit
+        access_audit.record(db, actor=user, action="settings.rmg_names", subject_type="setting",
+                            subject_name="RMG Productivity names", summary="; ".join(changes), commit=False)
+    return {"hidden": sorted(out), "added": sorted(inn)}
 
 
 # ------------------------------------------------------------------ the page
@@ -986,6 +1060,7 @@ def payload(book: Book, person: int | None, user) -> dict:
         "sections": SECTIONS, "metrics": [_row(book, s, person) for s in METRICS], "ratios": _ratios(book, person),
         "trend": trend, "people": book.people, "reasons": _reasons(book, person),
         "note_fields": NOTE_FIELDS, "entries": entries,
+        "can_manage_names": admin,
         "can_add_for": [p["user_id"] for p in book.people if admin or p["user_id"] == me],
         "log_starts": {k: v.isoformat() if v else None for k, v in book.first_log.items()},
     }

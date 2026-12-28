@@ -461,9 +461,10 @@ EVENTS: list[dict] = [
      "default_roles": []},
     {"event": "training.module_done",
      "label": "Training test submitted — RMG / manager told",
-     "description": "Sent to whoever gave the training and to the employee's Report Manager when the employee "
-                    "submits a module test: the module, the score and whether they passed.",
-     "default_roles": []},
+     "description": "Sent to RMG and to the employee's Report Manager when the employee submits a test: the "
+                    "file or module, the score and whether they passed. Admin / CEO are left out unless they are "
+                    "that person's Report Manager. Switch it off here to stop it for everyone.",
+     "default_roles": ["RMG"]},
     {"event": "training.reminder",
      "label": "Training reminder — the employee is nudged",
      "description": "Sent to the employee when RMG / GM or their Report Manager presses Remind on the training "

@@ -31,9 +31,9 @@ rule 4 Dec 2026).
   `reorder` changes a training already given — modules the trainee has started (or
   finished) stay where they are, only the ones not started move. The course's own
   default order is `training_library.set_course_order`.
-* Every submitted test tells the person who gave the training and the employee's
-  Report Manager (event `training.module_done`); the employee is told when training is
-  given (`training.assigned`). Notices never fail the action.
+* Every submitted test tells RMG and the employee's Report Manager, nobody else
+  (`done_recipients`, event `training.module_done`, 28 Dec 2026); the employee is told
+  when training is given (`training.assigned`). Notices never fail the action.
 """
 from __future__ import annotations
 
@@ -437,27 +437,51 @@ def _tell_assigned(db: Session, emp: Employee, a: TrainingAssignment, added: int
         log.info("training: assigned notice failed", exc_info=True)
 
 
+def done_recipients(db: Session, emp: Employee) -> tuple[dict[int, str], list[str]]:
+    """Who hears that `emp` finished a training test — ({login id: link}, extra addresses).
+
+    User rule (28 Dec 2026): ONLY the person's Reporting Manager and RMG. Whoever gave the
+    training is no longer told for having given it, and an Admin / CEO login that also holds
+    the RMG role is left out (they are told only when they ARE the Reporting Manager).
+    Admin edits the RMG side, or switches the notice off, in Email flows.
+    """
+    from services.notify import _user_ids_in_role, resolve_route
+    from services.panel_interviews import panel_user_ids
+    from services.users_admin import active_admin_ids
+
+    roles, extras, enabled = resolve_route(db, DONE_EVENT, ["RMG"])
+    if not enabled:
+        return {}, []
+    bench = f"/admin/?view=crm&p=bench/{emp.id}&sec=training"
+    admins = active_admin_ids(db)
+    out = {int(u): bench for r in roles for u in _user_ids_in_role(db, r) if int(u) not in admins}
+    for uid in panel_user_ids(db, emp.reporting_manager_id):
+        # A manager who is not RMG / Admin has no Bench page — their own My team page instead.
+        out.setdefault(int(uid), bench if uid in admins
+                       else f"/admin/?view=crm&p=my-team/{emp.id}&sec=training")
+    return out, extras
+
+
 def _tell_done(db: Session, emp: Employee, a: TrainingAssignment, module: TrainingModule, result: dict,
                what: str) -> None:
     try:
-        ids: set[int] = set()
-        if a.assigned_by:
-            ids.add(int(a.assigned_by))
-        if emp.reporting_manager_id:
-            mgr = db.get(Employee, emp.reporting_manager_id)
-            if mgr and mgr.user_id:
-                ids.add(int(mgr.user_id))
-        if not ids:
+        from services.notify import _compose, _context, _queue_extras, notify_user
+        to, extras = done_recipients(db, emp)
+        if not to and not extras:
             return
-        from services.notify import notify_user
         verdict = "passed" if result["passed"] else "did not pass"
+        title = f"{_name(emp)} finished {what}"
+        body = (f"{_name(emp)} scored {result['score']:.0f}% ({result['correct']}/{result['total']}) "
+                f"on the {what} test ({module.title}, {a.title}) and {verdict}.")
+        key = f"training_done:{a.id}:{module.id}:{what}:{result['score']}"
         with db.begin_nested():
-            for uid in ids:
-                notify_user(db, uid, f"{_name(emp)} finished {what}",
-                            f"{_name(emp)} scored {result['score']:.0f}% ({result['correct']}/{result['total']}) "
-                            f"on the {what} test ({module.title}, {a.title}) and {verdict}.",
-                            f"/admin/?view=crm&p=bench/{emp.id}&sec=training", event=DONE_EVENT,
-                            dedupe_key=f"training_done:{a.id}:{module.id}:{what}:{result['score']}:{uid}")
+            for uid, link in to.items():
+                notify_user(db, uid, title, body, link, event=DONE_EVENT, dedupe_key=f"{key}:{uid}")
+            if extras:
+                link = f"/admin/?view=crm&p=bench/{emp.id}&sec=training"
+                text, html = _compose(title, body, link)
+                _queue_extras(db, extras, subject=title, text=text, html=html, event=DONE_EVENT, actor=None,
+                              dedupe_prefix=key, template_context=_context(title, body, link))
         db.commit()
     except Exception:  # noqa: BLE001
         log.info("training: done notice failed", exc_info=True)

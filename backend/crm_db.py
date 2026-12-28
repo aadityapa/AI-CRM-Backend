@@ -41,6 +41,12 @@ def _load_repo_env() -> None:
 
 _load_repo_env()
 
+# The server's database password is renewed every 7 days; new connections pick
+# the new one up by themselves (does nothing on a PC). See services/db_password.
+from services.db_password import install as _install_db_password  # noqa: E402
+
+_install_db_password()
+
 # RLock: get_session_factory() holds the lock while calling get_engine(),
 # which acquires it again — a plain Lock would deadlock on that reentry.
 _lock = threading.RLock()

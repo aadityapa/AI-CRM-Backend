@@ -3254,6 +3254,12 @@ async def _static_cache_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, private"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+    elif path.startswith("/js/"):
+        # The interview page's modules import each other by plain name, so only
+        # app.js carries ?v=. Without this a browser may keep an old module after
+        # a deploy and run it beside the new ones (28 Dec 2026). The browser asks
+        # each time and gets a 304 when nothing changed.
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 

@@ -18,6 +18,10 @@ from urllib.parse import urlparse
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
+
+from services.db_password import install as _install_db_password
+
+_install_db_password()  # renewed RDS password — see services/db_password
 import threading
 from template_prompt import (
     build_default_template_prompt,
