@@ -1509,7 +1509,10 @@ def _sync_employee_from_joined_profile(db: Session, emp, profile: CandidateProfi
     from models import Employee
     if emp.candidate_profile_id is None:
         emp.candidate_profile_id = profile.id
+    was_active = bool(emp.is_active)
     emp.is_active = True
+    from services.employee_login import status_changed
+    status_changed(db, emp, was_active)          # re-hired: the login HR switched off comes back
 
     apply_profile_to_employee(emp, profile)
 

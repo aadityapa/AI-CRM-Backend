@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from crm_deps import CurrentUser, PageParams, get_crm_db, page_params, role_required
@@ -134,6 +135,23 @@ def user_open_work(user_id: int,
     return envelope(data={"open_work": svc.open_work(db, user_id),
                           "history": svc.user_history(db, user_id)},
                     message="Open work")
+
+
+class SwitchOffLeftIn(BaseModel):
+    user_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+@router.post("/users/switch-off-left")
+def switch_off_left(payload: SwitchOffLeftIn, db: Session = Depends(get_crm_db),
+                    user: CurrentUser = Depends(admin_only)):
+    """Switch off the picked logins of people who are Inactive on Employees (30 Dec 2026)."""
+    from services.employee_login import switch_off_left as run
+    r = run(db, payload.user_ids, user)
+    db.commit()
+    msg = f"{len(r['off'])} login{'' if len(r['off']) == 1 else 's'} switched off"
+    if r["left_on"]:
+        msg += " · left on: " + "; ".join(f"{n} ({why})" for n, why in r["left_on"])
+    return envelope(data=r, message=msg)
 
 
 @router.post("/users/{user_id}/activate")

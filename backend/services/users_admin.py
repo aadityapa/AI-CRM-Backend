@@ -289,7 +289,7 @@ def set_tab_access(db: Session, user_id: int, tabs: list[str] | None,
 
 
 #: Status filter values on the Users tab.
-USER_STATUSES = ("active", "inactive", "no_role", "password_pending")
+USER_STATUSES = ("active", "inactive", "no_role", "password_pending", "left")
 
 
 def _role_user_ids(db: Session, role: str) -> set[int]:
@@ -355,7 +355,7 @@ def list_users(db: Session, p: PageParams, *, status: str | None = None,
                role: str | None = None) -> tuple[list[dict], dict]:
     """Application logins (legacy role = hr), newest-id order kept stable.
 
-    Filters (7 Oct 2026): `status` active · inactive · no_role · password_pending,
+    Filters (7 Oct 2026): `status` active · inactive · no_role · password_pending · left,
     `role` = a built-in or custom role name. `meta.counts` gives the header tiles
     over the WHOLE list (search applied, filters not), so the numbers never move
     when a chip is clicked."""
@@ -383,8 +383,19 @@ def list_users(db: Session, p: PageParams, *, status: str | None = None,
         "no_role": len([i for i in every if i not in with_role]),
         "password_pending": len([i for i in every if i in pending_all]),
     }
+    # Logins still on although the person is Inactive on Employees (30 Dec 2026).
+    left: set[int] = set()
+    try:
+        with db.begin_nested():
+            from services.employee_login import left_logins
+            left = set(left_logins(db)) & active_ids
+    except Exception:  # noqa: BLE001 — a chip never breaks the list
+        pass
+    counts["left"] = len(left)
     keep = set(every)
-    if status == "active":
+    if status == "left":
+        keep &= left
+    elif status == "active":
         keep &= active_ids
     elif status == "inactive":
         keep -= active_ids

@@ -349,7 +349,7 @@ def employee_bulk_import(file: UploadFile = File(...),
         raise HTTPException(status_code=400, detail="File too large (max 10 MB)")
     try:
         result = import_workbook(db, content, mode=mode,
-                                 can_create=_bulk_can_create(db, user),
+                                 can_create=_bulk_can_create(db, user), actor=user,
                                  locked_fields=_bulk_locked_fields(db, user))
     except ValueError as exc:
         db.rollback()
@@ -370,6 +370,12 @@ def get_employee(employee_id: int, db: Session = Depends(get_crm_db),
                  user: CurrentUser = Depends(EMP_READ)):
     emp = get_employee_or_404(db, employee_id)
     data = serialize_employee(emp, db, detail=True)
+    try:                                          # their Orbit login, for the header (30 Dec 2026)
+        with db.begin_nested():
+            from services.employee_login import login_state
+            data["login"] = login_state(db, emp)
+    except Exception:  # noqa: BLE001
+        pass
     # Where they are today + their bench group, for the page header (26 Nov 2026).
     try:
         with db.begin_nested():
@@ -433,6 +439,7 @@ def update_employee(employee_id: int, body: EmployeeUpdate, db: Session = Depend
     if "candidate_profile_id" in data:
         validate_candidate_profile(db, data["candidate_profile_id"])
 
+    was_active = bool(emp.is_active)
     for field, value in data.items():
         setattr(emp, field, value)
     message = "Employee updated"
@@ -443,7 +450,12 @@ def update_employee(employee_id: int, body: EmployeeUpdate, db: Session = Depend
             message = "Employee updated — marked Inactive (last working day has passed)"
         elif emp.last_working_day and emp.is_active:
             message = (f"Employee updated — stays Active until the last working day "
-                       f"({emp.last_working_day:%d %b %Y}), then becomes Inactive")
+                       f"({emp.last_working_day:%d %b %Y}), then becomes Inactive and the Orbit login is switched off")
+    # The Orbit login follows the Status (30 Dec 2026, user ask).
+    from services.employee_login import status_changed
+    login = status_changed(db, emp, was_active, user)
+    if login:
+        message += f" · {login}"
     db.commit()
     db.refresh(emp)
     return envelope(serialize_employee(emp, db, detail=True), message)

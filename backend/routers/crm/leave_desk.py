@@ -3,10 +3,11 @@
 * `/me…` — the person's own leave: balances from their company leave policy, this
   year's holidays, their requests; apply; withdraw / cancel.
 * `/team…` — a reporting manager's queue: requests of the people who report to them
-  (`leave_applications.rm_employee_id`), approve / reject, who of the team is away.
+  (`leave_applications.rm_employee_id`), approve / reject, who of the team is away;
+  `/team/history` = the team's leave of one year.
 * `/hr…` — HR: every request with approve / reject, who is on leave, the leave
   policies (create · edit · apply to a role / designation / employment type…),
-  balances with adjustments, and "credit now".
+  balances with adjustments, "credit now", and `/hr/history` = everyone's leave of one year.
 
 Approving is `services.company_leave.decide` everywhere, so the rule (either the RM
 or HR approves — or, per policy, the RM first and then HR) is one rule.
@@ -178,6 +179,22 @@ def team_requests(status: str = "pending", db: Session = Depends(get_crm_db),
                           "team_size": len(team)})
 
 
+@router.get("/team/history")
+def team_history(year: int | None = None, db: Session = Depends(get_crm_db),
+                 user: CurrentUser = Depends(get_current_user)):
+    """The reporting manager's people (every level below them): their leave of one year."""
+    from services.employee_team import team_ids
+    from services.leave_history import history
+    mine = _my_ids(db, user)
+    team: dict = {}
+    for me_id in mine:
+        emp = db.get(Employee, me_id)
+        if emp is not None:
+            team.update(team_ids(db, emp))
+    rows, meta = history(db, year, employee_ids=set(team), rm_ids=mine)
+    return envelope(data=rows, meta=meta)
+
+
 def _decide_as_rm(db: Session, user, app_id: int, approve: bool, note: str | None):
     app = _app_or_404(db, app_id)
     if not svc.is_rm_of(db, user, app):
@@ -257,6 +274,15 @@ def hr_on_leave(day: date | None = None, days: int = 14, db: Session = Depends(g
     rows = svc.on_leave(db, day, None, until=day + timedelta(days=days - 1))
     today_rows = [r for r in rows if r["from_date"] <= day.isoformat() <= r["to_date"]]
     return envelope(data=rows, meta={"day": day.isoformat(), "today": len(today_rows)})
+
+
+@router.get("/hr/history")
+def hr_history(year: int | None = None, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(HR_READ)):
+    """Everyone's leave of one year, people who have left included — HR, and RMG / GM (or any
+    role) given the Leave Applications tab. A Team Lead reads their own people on /team/history."""
+    from services.leave_history import history
+    rows, meta = history(db, year)
+    return envelope(data=rows, meta=meta)
 
 
 # ------------------------------------------------------------------ HR: policies
@@ -385,42 +411,30 @@ def policy_people(policy_id: int, db: Session = Depends(get_crm_db), user: Curre
 # ------------------------------------------------------------------ HR: balances
 
 @router.get("/hr/balances")
-def hr_balances(search: str | None = None, policy_id: int | None = None, limit: int = 100,
+def hr_balances(year: int | None = None, search: str | None = None, policy_id: int | None = None, limit: int = 1000,
                 db: Session = Depends(get_crm_db), user: CurrentUser = Depends(HR_READ)):
-    limit = max(1, min(limit, 300))
-    pols = svc.all_policies(db, active_only=True)
-    q = select(Employee).where(Employee.is_active.is_(True)).order_by(Employee.first_name)
-    if search and search.strip():
-        term = f"%{search.strip().lower()}%"
-        q = q.where(or_(func.lower(Employee.first_name).like(term), func.lower(Employee.last_name).like(term),
-                        func.lower(Employee.employee_code).like(term)))
-    out = []
-    for emp in db.execute(q).scalars():
-        p = svc.policy_for(db, emp, None, pols)
-        if p is None or (policy_id and p.id != policy_id):
-            continue
-        s = svc.summary(db, emp)
-        out.append({"id": emp.id, "name": svc.name_of(emp), "code": emp.employee_code,
-                    "policy": s["policy"], "cards": s["cards"],
-                    "reporting_manager": s["reporting_manager"]})
-        if len(out) >= limit:
-            break
-    db.commit()
-    return envelope(data=out)
+    """A row a person with a balance card per leave type (`services/leave_profile.py`)."""
+    from services.leave_profile import balances
+    rows, meta = balances(db, year)
+    db.commit()                                   # credits brought up to date
+    words = (search or "").lower().split()
+    rows = [r for r in rows if all(w in f"{r['name']} {r['code'] or ''}".lower() for w in words)
+            and (not policy_id or (r["policy"] or {}).get("id") == policy_id)]
+    return envelope(data=rows[:max(1, min(limit, 1000))], meta={**meta, "total": len(rows)})
 
 
 @router.get("/hr/employees/{employee_id}")
-def hr_employee_leave(employee_id: int, db: Session = Depends(get_crm_db), user: CurrentUser = Depends(HR_READ)):
+def hr_employee_leave(employee_id: int, year: int | None = None, db: Session = Depends(get_crm_db),
+                      user: CurrentUser = Depends(HR_READ)):
+    """One person's leave of one year: balances, history, passbook (Balances tab and
+    Employees ▸ person ▸ Leave)."""
     emp = db.get(Employee, employee_id)
     if emp is None:
         raise HTTPException(status_code=404, detail="Employee not found")
-    data = svc.summary(db, emp)
-    db.commit()
-    apps = db.execute(select(LeaveApplication).where(LeaveApplication.employee_id == emp.id)
-                      .order_by(LeaveApplication.from_date.desc()).limit(200)).scalars().all()
-    data["applications"] = svc.app_rows(db, list(apps), user)
-    data["ledger"] = svc.ledger(db, emp.id, data["year"])
-    data["employee"] = {"id": emp.id, "name": svc.name_of(emp), "code": emp.employee_code}
+    from services.leave_profile import person
+    data = person(db, emp, year)
+    db.commit()                                   # credits brought up to date
+    data["project_leave"] = _project_leave(db, emp)
     return envelope(data=data)
 
 

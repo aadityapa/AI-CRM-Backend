@@ -58,7 +58,11 @@ def run_employee_separations(db: Session, today: date | None = None) -> dict:
         Employee.last_working_day.is_not(None),
         Employee.last_working_day < today,
     )).scalars().all()
+    from services.employee_login import status_changed
     made = [e.id for e in rows if apply_separation(e, today)]
+    for e in rows:                                # the Orbit login goes with the status (30 Dec 2026)
+        if e.id in made:
+            status_changed(db, e, True, reason=f"Last working day was {e.last_working_day:%d %b %Y}")
     db.commit()
     if made:
         logger.info("employee separations: %d made inactive (%s)", len(made), made)

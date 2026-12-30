@@ -285,8 +285,11 @@ def summary(db: Session, emp: Employee, today: date | None = None) -> dict:
             t = rule.leave_type
             row = balance_row(db, emp.id, rule.leave_type_id, today.year, create=False)
             apps = _live_apps(db, emp.id, leave_type_id=rule.leave_type_id, start=year_start, end=year_end)
-            pending = sum(float(_d(a.days)) for a in apps if a.status == "Pending")
-            taken = sum(float(_d(a.days)) for a in apps if a.status == "Approved")
+            # a leave over New Year is charged to the year of its first day (`apply_consumption`);
+            # customer-project leave has its own balance on the assignment
+            own = [a for a in apps if a.from_date.year == today.year and a.project_employee_id is None]
+            pending = sum(float(_d(a.days)) for a in own if a.status == "Pending")
+            taken = sum(float(_d(a.days)) for a in own if a.status == "Approved")
             month_key = f"{today:%Y-%m}"
             this_month = sum(_app_days_by_month(a, policy.count_weekends, holidays).get(month_key, 0.0) for a in apps)
             balance = float(_d(row.balance)) if row else 0.0
@@ -372,7 +375,7 @@ def check_and_count(db: Session, emp: Employee, policy: CompanyLeavePolicy, rule
         bal = float(_d(row.balance)) if row else 0.0
         pending = sum(float(_d(a.days)) for a in _live_apps(
             db, emp.id, leave_type_id=rule.leave_type_id, start=date(year, 1, 1), end=date(year, 12, 31),
-            statuses=("Pending",)) if a.id != exclude_app_id)
+            statuses=("Pending",)) if a.id != exclude_app_id and a.from_date.year == year and a.project_employee_id is None)
         available = max(0.0, bal - pending)
         if days > available + 1e-9:
             extra = rule_for(policy, _additional_type_id(policy, rule))
@@ -899,17 +902,3 @@ def adjust_balance(db: Session, user, emp: Employee, leave_type_id: int, amount:
            f"hr_adjust:{emp.id}:{datetime.now(timezone.utc):%Y%m%d%H%M%S}",
            f"HR ({user_name(user)}): {note.strip()}")
     return row
-
-
-def ledger(db: Session, emp_id: int, year: int) -> list[dict]:
-    types = {t.id: t.name for t in db.execute(select(LeavePolicyType)).scalars()}
-    q = (select(LeaveAccrualEvent).where(LeaveAccrualEvent.employee_id == emp_id)
-         .order_by(LeaveAccrualEvent.created_at.desc(), LeaveAccrualEvent.id.desc()).limit(200))
-    out = []
-    for ev in db.execute(q).scalars():
-        if ev.created_at and ev.created_at.year not in (year, year + 1) and not (ev.source or "").endswith(str(year)):
-            continue
-        out.append({"id": ev.id, "leave_type_name": types.get(ev.leave_type_id, ""), "kind": ev.event_type,
-                    "amount": _f(ev.amount), "balance_after": _f(ev.balance_after), "note": ev.note,
-                    "at": ev.created_at.isoformat() if ev.created_at else None})
-    return out

@@ -180,7 +180,7 @@ from services.interview import skill_bank as interview_skill_bank
 from services.interview import skill_bank_fill as interview_skill_bank_fill
 from services.interview import proctoring as interview_proctoring
 from services.interview import device_policy as interview_device_policy
-from services import ai_models, template_archive
+from services import ai_models, template_archive, training_cdn
 from services.report_links import ai_report_link
 from utils.interview_limits import (
     MAX_COUNT_MODE_QUESTIONS,
@@ -3179,7 +3179,8 @@ async def _security_headers(request: Request, call_next):
         # 2026). storage.googleapis.com is the face model's fallback location
         # when the self-hosted copy under /vendor/mediapipe is missing.
         "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        f"media-src 'self' blob:{training_cdn.csp_source()}; "
         "connect-src 'self' https://api.openai.com https://cdn.jsdelivr.net https://storage.googleapis.com; "
         "frame-ancestors 'self'",
     )

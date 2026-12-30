@@ -229,7 +229,7 @@ def test_the_users_list_filters_and_counts(db):
     db.execute(text("UPDATE registration_data SET must_change_password = 1 WHERE id = 2"))
     db.commit()
     rows, meta = svc.list_users(db, page_params())
-    assert meta["counts"] == {"total": 4, "active": 3, "inactive": 1, "no_role": 1, "password_pending": 1}
+    assert meta["counts"] == {"total": 4, "active": 3, "inactive": 1, "no_role": 1, "password_pending": 1, "left": 0}
     by_id = {r["id"]: r for r in rows}
     assert by_id[2]["must_change_password"] is True and by_id[1]["must_change_password"] is False
     assert [r["id"] for r in svc.list_users(db, page_params(), status="inactive")[0]] == [3]

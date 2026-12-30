@@ -42,7 +42,7 @@ def test_folder_names_kinds_and_signed_links():
     exp, sig = url.split("exp=")[1].split("&sig=")
     assert lib.verify(7, "abc", exp, sig, now=1000)
     assert not lib.verify(8, "abc", exp, sig, now=1000)                 # another module
-    assert not lib.verify(7, "abc", exp, sig, now=1000 + lib.SIGNED_TTL_S + 1)   # expired
+    assert not lib.verify(7, "abc", exp, sig, now=1000 + lib.SIGNED_TTL_S + lib.SIGNED_STEP_S + 1)   # expired
 
 
 def test_questions_are_checked_parsed_and_scored():

@@ -306,6 +306,12 @@ EVENTS: list[dict] = [
                     "Karnex employee applies from My Workspace with their Karnex resume. They wait at "
                     "Sourcing, already interested, marked Internal.",
      "default_roles": ["TA"]},
+    # Status → login (30 Dec 2026, services/employee_login.py).
+    {"event": "employee.admin_login_left_on",
+     "label": "Inactive employee still has an Admin / CEO login",
+     "description": "Sent when a person is made Inactive on Employees but their login holds Admin / CEO, so it "
+                    "was not switched off by itself: an Admin decides.",
+     "default_roles": ["Admin", "CEO"]},
     # My Workspace (27 Nov 2026): an employee refers a friend.
     {"event": "employee.referral",
      "label": "Employee referred a friend (My Workspace)",

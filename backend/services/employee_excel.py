@@ -680,7 +680,7 @@ def _find_header_row(ws) -> tuple[int, dict[int, Col]] | None:
 
 
 def import_workbook(db: Session, file_bytes: bytes, *, mode: str = "fill",
-                    can_create: bool = True, locked_fields: Iterable[str] = ()) -> dict:
+                    can_create: bool = True, actor=None, locked_fields: Iterable[str] = ()) -> dict:
     """Update existing employees (fill blanks, or overwrite in ``overwrite``
     mode) and create new ones. Every row in its own SAVEPOINT. Caller commits
     (or rolls back for a preview)."""
@@ -738,6 +738,7 @@ def import_workbook(db: Session, file_bytes: bytes, *, mode: str = "fill",
                     emp = Employee(first_name=first[:120], email=email, profile_type=ProfileType.INTERNAL)
                     db.add(emp)
                     db.flush()
+                was_active = True if new else bool(emp.is_active)
                 changes, differ = _apply_row(db, ctx, emp, cells, mapping,
                                              mode="overwrite" if new else mode,
                                              locked=locked, new=new)
@@ -749,11 +750,13 @@ def import_workbook(db: Session, file_bytes: bytes, *, mode: str = "fill",
                     if not ("is_active" in changes and emp.is_active):
                         apply_separation(emp)
                 db.flush()
+                from services.employee_login import status_changed
+                login = status_changed(db, emp, was_active, actor)
                 seen_ids.add(emp.id)
                 nm = " ".join(x for x in (emp.first_name, emp.last_name) if x) or emp.email
                 item = {"row": row_no, "id": emp.id, "label": nm,
                         "fields": [_BY_KEY[k].header for k in changes],
-                        "matched_by": how}
+                        "matched_by": how, "login": login or None}
                 if new:
                     created.append(item)
                 elif changes:

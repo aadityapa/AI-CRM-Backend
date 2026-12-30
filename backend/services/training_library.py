@@ -41,11 +41,15 @@ from sqlalchemy.orm import Session
 from models.training_library import (
     TrainingAssessment, TrainingAssignment, TrainingCourse, TrainingModule, TrainingProgress,
 )
-from services import ms_graph
+from services import ms_graph, training_cdn
 
 log = logging.getLogger("karnex.training.library")
 
 SIGNED_TTL_S = 6 * 3600
+#: A link's expiry is rounded up to the hour, so asking again gives the SAME link: the page
+#: re-reads a module every 10 s while a test is being written, and a new link each time
+#: restarted the video from the beginning (28 Dec 2026).
+SIGNED_STEP_S = 3600
 MAX_FILE_MB = 300
 TEXT_LIMIT = 24000
 COURSE_MATERIAL = "Course material"
@@ -132,7 +136,8 @@ def verify(module_id: int, key: str, exp, sig: str, now: float | None = None) ->
 
 def file_url(module_id: int, key: str, *, preview: bool = False, pdf: bool = False,
              now: float | None = None) -> str:
-    exp = int((now if now is not None else time.time()) + SIGNED_TTL_S)
+    at = int(now if now is not None else time.time())
+    exp = (at // SIGNED_STEP_S + 1) * SIGNED_STEP_S + SIGNED_TTL_S
     tail = "/preview" if preview else ("/pdf" if pdf else "")
     return f"/api/training-files/{int(module_id)}/{quote(key)}{tail}?exp={exp}&sig={sign(module_id, key, exp)}"
 
@@ -145,6 +150,9 @@ def files_out(module: TrainingModule, *, signed: bool = True, only: set[str] | N
         row = {k: f.get(k) for k in ("key", "name", "size", "mime", "kind", "source", "modified")}
         if signed and (only is None or f.get("key") in only):
             row["url"] = file_url(module.id, f["key"])
+            via_cdn = training_cdn.media_url(row["url"], f.get("kind"))
+            if via_cdn:  # our own link stays beside it — the player falls back to it
+                row["direct_url"], row["url"] = row["url"], via_cdn
             if f.get("kind") in OFFICE_KINDS and f.get("source") == "onedrive":
                 row["preview_url"] = file_url(module.id, f["key"], preview=True)
                 if pdf_convertible(f):
